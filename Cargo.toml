@@ -7,3 +7,4 @@ edition = "2024"
 gpui-kit = "0.13.0"
 gpui-webview = "0.13.0"
 wry = "0.57"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
