@@ -13,31 +13,49 @@ use gpui_kit::{
 use serde::{Deserialize, Serialize};
 
 const SETTINGS_FILE: &str = "rb_settings";
+pub(crate) const BUNDLED_HOME_URL: &str = "rb-home://local/home.html";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     default_url: String,
     search_engine: String,
+    #[serde(default)]
+    local_home_migrated: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            default_url: "https://www.google.com".into(),
+            default_url: BUNDLED_HOME_URL.into(),
             search_engine: "https://www.google.com/search?q=".into(),
+            local_home_migrated: true,
         }
     }
 }
 
 impl Config {
-    pub fn get(key: &str) -> Result<String, ConfyError> {
+    fn load() -> Result<Self, ConfyError> {
         let mut config: Self = confy::load(SETTINGS_FILE, None)?;
+        if !config.local_home_migrated {
+            if matches!(
+                config.default_url.as_str(),
+                "https://www.google.com" | "https://www.google.com/"
+            ) {
+                config.default_url = BUNDLED_HOME_URL.into();
+            }
+            config.local_home_migrated = true;
+        }
+        Ok(config)
+    }
+
+    pub fn get(key: &str) -> Result<String, ConfyError> {
+        let mut config = Self::load()?;
         Ok(config.field(key)?.clone())
     }
 
     pub fn set(key: &str, value: &str) -> Result<(), ConfyError> {
-        let mut config: Self = confy::load(SETTINGS_FILE, None)?;
+        let mut config = Self::load()?;
         *config.field(key)? = value.to_owned();
         confy::store(SETTINGS_FILE, None, &config)
     }
@@ -126,6 +144,7 @@ impl Render for SettingsWindow {
                         let config = Config {
                             default_url: settings.default_url.read(cx).value().to_string(),
                             search_engine: settings.search_engine.read(cx).value().to_string(),
+                            local_home_migrated: true,
                         };
                         settings.status = Some(match confy::store(SETTINGS_FILE, None, &config) {
                             Ok(()) => "Settings saved.".into(),

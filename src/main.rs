@@ -1,19 +1,20 @@
-use gpui_kit::component::{
-    ActiveTheme, Disableable, IndexPath, Sizable, TITLE_BAR_HEIGHT, Theme, ThemeMode, TitleBar,
-    button::{Button, ButtonVariants},
-    searchable_list::SearchableVec,
-    select::{Select, SelectEvent, SelectState},
-};
+use gpui_kit::{base::NavOperation::Pop, component::{
+    ActiveTheme, Disableable, IndexPath, Sizable, TITLE_BAR_HEIGHT, Theme, ThemeMode, TitleBar, button::{Button, ButtonVariants}, menu::PopupMenu, searchable_list::SearchableVec, select::{Select, SelectEvent, SelectState},
+}};
 use gpui_kit::*;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::http_client::Url;
 pub mod prompt;
+mod ac;
+use ac::{AddressBarAutocomplete, fetch_search_suggestions};
+use gpui_kit::base::input::{MoveDown, MoveUp};
 mod settings;
 mod tabbar;
 use gpui_webview::WebView;
 use tabbar::Tab;
-use settings::{Config, SettingsWindow};
+use settings::{BUNDLED_HOME_URL, Config, SettingsWindow};
 use gpui_kit::assets::IconName;
 
 
@@ -34,6 +35,7 @@ struct Browser {
       active_tab: usize,
       tab_scroll: ScrollHandle,
       input: Entity<InputState>,
+      autocomplete: AddressBarAutocomplete,
       history_db: Connection,
       history_range: Entity<SelectState<SearchableVec<&'static str>>>,
       _history_range_subscription: Subscription,
@@ -42,13 +44,72 @@ struct Browser {
       _address_sync: Task<()>,
       side_panel: Option<Entity<WebView>>,
       new_tab_menu: Option<EntityId>,
+      bookmarks_menu_open: bool,
 }
 
 const BROWSER_TITLE_BAR_HEIGHT: Pixels = px(44.);
 
 static BUILT_IN_PROTOCOL: &'static str = "rb://";
 
+fn homepage_url() -> String {
+    let home = Config::get_or_default("default_url");
+    if cfg!(any(target_os = "windows", target_os = "android")) && home == BUNDLED_HOME_URL {
+        // Wry rewrites custom protocols to this host on WebView2 and Android.
+        "http://rb-home.local/home.html".into()
+    } else {
+        home
+    }
+}
+
+fn is_home_url(url: &str, home: &str) -> bool {
+    url == home
+        || Url::parse(url)
+            .is_ok_and(|url| Url::parse(home).is_ok_and(|home| url == home))
+}
+
+fn search_url(text: &str) -> String {
+    let search_engine = Config::get_or_default("search_engine");
+    let query: String = form_urlencoded::byte_serialize(text.as_bytes()).collect();
+    format!("{search_engine}{query}")
+}
+
 impl Browser {
+    fn webview_builder() -> wry::WebViewBuilder<'static> {
+        wry::WebViewBuilder::new()
+            .with_user_agent(Self::web_user_agent())
+            .with_custom_protocol("rb-home".into(), |_, request| {
+                use std::borrow::Cow;
+                use wry::http::{HeaderValue, Response, StatusCode, header::CONTENT_TYPE};
+
+                if request.uri().host() == Some("local") && request.uri().path() == "/home.html" {
+                    let body = Cow::Borrowed(include_bytes!("home.html").as_slice());
+                    let mut response = Response::new(body);
+                    response.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    );
+                    response
+                } else {
+                    let mut response = Response::new(Cow::Borrowed(&[][..]));
+                    *response.status_mut() = StatusCode::NOT_FOUND;
+                    response
+                }
+            })
+    }
+
+    fn open_search_suggestion(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let url = search_url(text);
+        let tab = &mut self.tabs[self.active_tab];
+        tab.built_in_url = None;
+        tab.webview.update(cx, |view, _| view.load_url(&url));
+        tab.address = if is_home_url(&url, &homepage_url()) {
+            SharedString::default()
+        } else {
+            url.into()
+        };
+        self.show_active_tab(window, cx);
+    }
+
     fn web_theme(window: &Window) -> wry::Theme {
         if ThemeMode::from(window.appearance()).is_dark() {
             wry::Theme::Dark
@@ -70,22 +131,22 @@ impl Browser {
     }
 
     fn build_tab(window: &mut Window, cx: &mut App, add_to_history: bool) -> wry::Result<Tab> {
-        let builder = wry::WebViewBuilder::new()
+        let builder = Self::webview_builder()
             .with_devtools(true)
-            .with_user_agent(Self::web_user_agent())
             .with_back_forward_navigation_gestures(true);
         let builder = builder.with_incognito(!add_to_history);
-        let tab = Tab::new(builder, Config::get_or_default("default_url"), add_to_history, window, cx)?;
+        let tab = Tab::new(builder, homepage_url(), add_to_history, window, cx)?;
         if let Err(error) = tab.webview.read(cx).set_theme(Self::web_theme(window)) {
             eprintln!("Could not update webview appearance: {error}");
         }
         Ok(tab)
     }
 
-    fn show_active_tab(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.autocomplete.clear();
         let tab = &self.tabs[self.active_tab];
         self.tab_scroll.scroll_to_item(self.active_tab);
-        Self::set_tab_visibility(tab, self.new_tab_menu.is_none() && tab.built_in_url.is_none(), cx);
+        Self::set_tab_visibility(tab, !self.webview_popup_open() && tab.built_in_url.is_none(), cx);
         self.input.update(cx, |input, cx| input.set_value(tab.address.clone(), window, cx));
         cx.notify();
     }
@@ -153,13 +214,12 @@ impl Browser {
             return;
         }
 
-        let builder = wry::WebViewBuilder::new()
-            .with_user_agent(Self::web_user_agent())
-            .with_visible(self.new_tab_menu.is_none())
-            .with_url(Config::get_or_default("default_url"));
+        let builder = Self::webview_builder()
+            .with_visible(!self.webview_popup_open())
+            .with_url(homepage_url());
         match WebView::build(builder, window, cx) {
             Ok(webview) => {
-                if self.new_tab_menu.is_some()
+                if self.webview_popup_open()
                     && let Err(error) = webview.set_visible(false)
                 {
                     eprintln!("Could not hide split view behind menu: {error}");
@@ -176,8 +236,16 @@ impl Browser {
 
     fn set_new_tab_menu(&mut self, menu: Option<EntityId>, cx: &mut Context<Self>) {
         self.new_tab_menu = menu;
+        self.sync_webview_popup_visibility(cx);
+    }
+
+    fn webview_popup_open(&self) -> bool {
+        self.new_tab_menu.is_some() || self.bookmarks_menu_open
+    }
+
+    fn sync_webview_popup_visibility(&self, cx: &mut Context<Self>) {
         // Native webviews are painted above GPUI popups on this backend.
-        let showing_page = menu.is_none();
+        let showing_page = !self.webview_popup_open();
         let tab = &self.tabs[self.active_tab];
         Self::set_tab_visibility(tab, showing_page && tab.built_in_url.is_none(), cx);
         if let Some(panel) = &self.side_panel
@@ -214,11 +282,47 @@ impl Browser {
             });
             let input_subscription = cx.subscribe_in(&input, window, |browser, state, event, window, cx| {
                 match event {
-                    InputEvent::Change => {}
-                    InputEvent::PressEnter { secondary, .. } => {
-                        println!("Enter pressed, secondary: {}", secondary);
-                        let value = state.read(cx).value();
+                    InputEvent::Change => {
+                        let input = state.read(cx).value();
+                        let tab = &browser.tabs[browser.active_tab];
+                        if tab.add_to_history && input != tab.address {
+                            if let Err(error) = browser.autocomplete.update_suggestions(
+                                &browser.history_db,
+                                input.trim(),
+                            ) {
+                                eprintln!("Could not load address suggestions: {error}");
+                            }
+                            let query = input.trim();
+                            if !query.is_empty() && !query.contains("://") {
+                                let query = query.to_owned();
+                                browser.autocomplete.search_task = Some(cx.spawn_in(window, async move |browser, cx| {
+                                    let executor = cx.background_executor();
+                                    executor.timer(Duration::from_millis(250)).await;
+                                    let suggestions = executor.spawn(async move {
+                                        fetch_search_suggestions(&query)
+                                    }).await;
+                                    if let Some(suggestions) = suggestions {
+                                        let _ = browser.update_in(cx, |browser, _, cx| {
+                                            browser.autocomplete.append_search_suggestions(suggestions);
+                                            cx.notify();
+                                        });
+                                    }
+                                }));
+                            }
+                        } else {
+                            browser.autocomplete.clear();
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        let value = browser.autocomplete.selected().cloned()
+                            .unwrap_or_else(|| state.read(cx).value());
+                        browser.autocomplete.clear();
+                        cx.notify();
                         let address = value.trim();
+                        if address.is_empty() {
+                            return;
+                        }
                         let tab = &mut browser.tabs[browser.active_tab];
                         let built_in = address.starts_with(BUILT_IN_PROTOCOL);
                         Self::set_tab_visibility(tab, !built_in, cx);
@@ -230,14 +334,21 @@ impl Browser {
                             let url = if address.starts_with("http://") || address.starts_with("https://") {
                                 address.to_owned()
                             } else {
-                                format!("{}{}", Config::get_or_default("search_engine"), address)
+                                search_url(address)
                             };
+                            if is_home_url(&url, &homepage_url()) {
+                                tab.address = SharedString::default();
+                                browser.input.update(cx, |input, cx| input.set_value("", window, cx));
+                            }
                             tab.webview.update(cx, |view, _| view.load_url(&url));
                         }
                         cx.notify();
                     }
                     InputEvent::Focus => println!("Input focused"),
-                    InputEvent::Blur => println!("Input blurred"),
+                    InputEvent::Blur => {
+                        browser.autocomplete.clear();
+                        cx.notify();
+                    }
                 }
             });
 
@@ -251,6 +362,7 @@ impl Browser {
                 loop {
                     if browser.update_in(cx, |browser, window, cx| {
                         let mut refresh_tabs = false;
+                        let mut home = None;
                         for (index, tab) in browser.tabs.iter_mut().enumerate() {
                             refresh_tabs |= tab.sync_title();
                             let Ok(url) = tab.webview.read(cx).raw().url() else {
@@ -264,17 +376,24 @@ impl Browser {
                             }
                             tab.last_url = url;
                             tab.sync_favicon();
-                            if tab.add_to_history && let Err(error) = browser.history_db.execute(
+                            let home = home.get_or_insert_with(homepage_url);
+                            let at_home = is_home_url(&tab.last_url, home);
+                            if tab.add_to_history && !at_home && let Err(error) = browser.history_db.execute(
                                 "INSERT INTO history (url) VALUES (?1)",
                                 [tab.last_url.as_str()],
                             ) {
                                 eprintln!("Could not record history: {error}");
                             }
                             if tab.built_in_url.is_none() {
-                                tab.address = tab.last_url.clone().into();
+                                tab.address = if at_home {
+                                    SharedString::default()
+                                } else {
+                                    tab.last_url.clone().into()
+                                };
                                 if index == browser.active_tab
                                     && browser.input.read(cx).value() != tab.address
                                 {
+                                    browser.autocomplete.clear();
                                     browser.input.update(cx, |input, cx| {
                                         input.set_value(tab.address.clone(), window, cx);
                                     });
@@ -297,7 +416,9 @@ impl Browser {
                 tab_scroll: ScrollHandle::new(),
                 side_panel: None,
                 new_tab_menu: None,
+                bookmarks_menu_open: false,
                 input,
+                autocomplete: AddressBarAutocomplete::default(),
                 history_db,
                 history_range,
                 _history_range_subscription: history_range_subscription,
@@ -307,6 +428,44 @@ impl Browser {
             }
         })
     }
+}
+
+fn get_bookmarks() -> Vec<(String, String)> {
+    let conn = Connection::open("bookmarks.db").expect("Failed to open bookmarks database");
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS bookmarks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, url TEXT NOT NULL, ts DATETIME DEFAULT CURRENT_TIMESTAMP)",
+        [],
+    ).expect("Failed to create bookmarks table");
+    let mut stmt = conn.prepare("SELECT title, url FROM bookmarks").expect("Failed to prepare statement");
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    }).expect("Failed to execute query");
+    rows.collect::<rusqlite::Result<Vec<_>>>().unwrap_or_default()
+}
+
+fn bookmark_url(title: &str, url: &str) -> rusqlite::Result<()> {
+    let conn = Connection::open("bookmarks.db")?;
+    conn.execute(
+        "INSERT INTO bookmarks (title, url) VALUES (?1, ?2)",
+        [title, url],
+    )?;
+    Ok(())
+}
+
+fn unbookmark_url(url: &str) -> rusqlite::Result<()> {
+    let conn = Connection::open("bookmarks.db")?;
+    conn.execute(
+        "DELETE FROM bookmarks WHERE url = ?1",
+        [url],
+    )?;
+    Ok(())
+}
+
+fn is_bookmarked(url: &str) -> rusqlite::Result<bool> {
+    let conn = Connection::open("bookmarks.db")?;
+    let mut stmt = conn.prepare("SELECT COUNT(*) FROM bookmarks WHERE url = ?1")?;
+    let count: i64 = stmt.query_row([url], |row| row.get(0))?;
+    Ok(count > 0)
 }
 
 fn render_built_in_page(url: &str, browser: &Browser, cx: &Context<Browser>) -> impl IntoElement {
@@ -326,7 +485,12 @@ fn render_built_in_page(url: &str, browser: &Browser, cx: &Context<Browser>) -> 
              WHERE ?1 IS NULL OR timestamp >= datetime('now', ?1)
              ORDER BY id DESC",
         )?;
-        query.query_map([range], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+        let home = homepage_url();
+        let mut entries = query.query_map([range], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        entries.retain(|(url, _)| !is_home_url(url, &home));
+        Ok(entries)
     })();
 
     let browser_handle = cx.weak_entity();
@@ -397,11 +561,13 @@ fn render_built_in_page(url: &str, browser: &Browser, cx: &Context<Browser>) -> 
 
 impl Render for Browser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let browser_handle = cx.weak_entity();
         let tab = &self.tabs[self.active_tab];
         let back_webview = tab.webview.clone();
         let forward_webview = tab.webview.clone();
         let reload_webview = tab.webview.clone();
         let home_webview = tab.webview.clone();
+        let current_url = tab.address.clone();
         let theme = cx.theme();
 
         let built_in = tab.built_in_url.is_some();
@@ -477,7 +643,13 @@ impl Render for Browser {
                                     if let Err(error) = webview.set_visible(true) {
                                         eprintln!("Could not show webview: {error}");
                                     }
-                                    browser.input.update(cx, |input, cx| input.set_value(url, window, cx));
+                                    let address = if is_home_url(&url, &homepage_url()) {
+                                        SharedString::default()
+                                    } else {
+                                        url.into()
+                                    };
+                                    browser.tabs[browser.active_tab].address = address.clone();
+                                    browser.input.update(cx, |input, cx| input.set_value(address, window, cx));
                                     cx.notify();
                                     return;
                                 }
@@ -532,12 +704,12 @@ impl Render for Browser {
                             .icon(IconName::House)
                             .tooltip("Home")
                             .disabled(built_in)
-                            .on_click(move |_, _, cx| {
-                                let default_url = Config::get_or_default("default_url");
-                                home_webview.update(cx, |view, _| {
-                                    view.load_url(&default_url)
-                                });
-                            }),
+                            .on_click(cx.listener(move |browser, _, window, cx| {
+                                let default_url = homepage_url();
+                                home_webview.update(cx, |view, _| view.load_url(&default_url));
+                                browser.tabs[browser.active_tab].address = SharedString::default();
+                                browser.input.update(cx, |input, cx| input.set_value("", window, cx));
+                            })),
                     ).child(
                         Button::new("History")
                         .ghost()
@@ -550,9 +722,106 @@ impl Render for Browser {
                             tab.built_in_url = Some(tab.address.clone());
                             browser.show_active_tab(window, cx);
                         })),
-                    ),
+                    )
+                    .child(
+
+                        Button::new("Bookmarks")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Star)
+                            .tooltip("Bookmarks")
+                            .dropdown_caret(false)
+                            .dropdown_menu(
+                            move |mut menu, _, _| {
+
+                                let url = current_url.clone();
+
+                                if is_bookmarked(&url).expect("msg") {
+                                    let browser = browser_handle.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new("Remove Bookmark")
+                                            .on_click(move |_, _, cx| {
+                                                let _ = browser.update(cx, |browser, cx| {
+                                                    if let Err(error) = unbookmark_url(&url) {
+                                                        eprintln!("Could not remove bookmark: {error}");
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                } else {
+                                    let browser = browser_handle.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new("Add Bookmark")
+                                            .on_click(move |_, _, cx| {
+                                                let _ = browser.update(cx, |browser, cx| {
+                                                    let tab = &mut browser.tabs[browser.active_tab];
+                                                    tab.sync_title();
+                                                    let title = tab.page_title()
+                                                        .filter(|_| tab.address == url)
+                                                        .unwrap_or(url.as_ref());
+                                                    if let Err(error) = bookmark_url(title, &url) {
+                                                        eprintln!("Could not add bookmark: {error}");
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+
+                                let bookmarks = get_bookmarks();
+                                if bookmarks.is_empty() {
+                                    menu = menu.item(PopupMenuItem::new("No bookmarks"));
+                                } else {
+                                    for (title, url) in bookmarks {
+                                        let browser = browser_handle.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(title)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = browser.update(cx, |browser, cx| {
+                                                        let tab = &mut browser.tabs[browser.active_tab];
+                                                        tab.address = if is_home_url(&url, &homepage_url()) {
+                                                            SharedString::default()
+                                                        } else {
+                                                            url.clone().into()
+                                                        };
+                                                        if url.starts_with(BUILT_IN_PROTOCOL) {
+                                                            tab.built_in_url = Some(url.clone().into());
+                                                        } else {
+                                                            tab.built_in_url = None;
+                                                            tab.webview.update(cx, |view, _| view.load_url(&url));
+                                                        }
+                                                        browser.show_active_tab(window, cx);
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                }
+                                menu
+                            }
+                            )
+                            .on_open_change(cx.listener(|browser, open, _, cx| {
+                                browser.bookmarks_menu_open = *open;
+                                browser.sync_webview_popup_visibility(cx);
+                            }))
+
+                    )
             )
-            .child(tabbar::render_tabbar(self, cx));
+            .child(tabbar::render_tabbar(self, cx))
+            .capture_action(cx.listener(|browser, _: &MoveDown, window, cx| {
+                if !browser.autocomplete.is_empty() && browser.input.focus_handle(cx).is_focused(window) {
+                    browser.autocomplete.select_next();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|browser, _: &MoveUp, window, cx| {
+                if !browser.autocomplete.is_empty() && browser.input.focus_handle(cx).is_focused(window) {
+                    browser.autocomplete.select_previous();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }));
 
         div()
             .flex()
@@ -565,6 +834,9 @@ impl Render for Browser {
                     .border_color(theme.border)
                     .child(toolbar),
             )
+            .when(!self.autocomplete.is_empty(), |root| {
+                root.child(self.autocomplete.render(cx))
+            })
             .child(content)
     }
 }

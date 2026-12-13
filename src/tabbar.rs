@@ -18,6 +18,7 @@ use gpui_webview::WebView;
 
 use crate::Browser;
 
+
 // Read the site's icon inside its own WebView and rasterize it at toolbar size.
 const FAVICON_SCRIPT: &str = r#"
 window.addEventListener("load", async () => {
@@ -117,10 +118,10 @@ impl Tab {
         Ok(Self {
             webview: cx.new(|_| webview),
             built_in_url: None,
-            address: home.into(),
+            address: SharedString::default(),
             last_url: String::new(),
             add_to_history,
-            title: "New tab".into(),
+            title: SharedString::default(),
             pending_title,
             favicon: None,
             pending_favicon,
@@ -132,7 +133,6 @@ impl Tab {
             return false;
         };
         let title = title.trim();
-        let title = if title.is_empty() { "New tab" } else { title };
         if self.title.as_ref() == title {
             return false;
         }
@@ -174,10 +174,20 @@ impl Tab {
             .into_any_element()
     }
 
+    pub(crate) fn page_title(&self) -> Option<&str> {
+        match self.built_in_url.as_deref() {
+            Some(url) if url.trim_end_matches('/') == "rb://history" => Some("History"),
+            Some(_) => None,
+            None if !self.title.is_empty() => Some(self.title.as_ref()),
+            None => None,
+        }
+    }
+
     fn label(&self) -> SharedString {
         match self.built_in_url.as_deref() {
             Some(url) if url.trim_end_matches('/') == "rb://history" => "History".into(),
             Some(url) => url.to_owned().into(),
+            None if self.title.is_empty() => "New tab".into(),
             None => self.title.clone(),
         }
     }
