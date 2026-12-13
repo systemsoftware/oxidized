@@ -1,14 +1,14 @@
-use std::io;
-
 use confy::ConfyError;
 use gpui_kit::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window,
+    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, StatefulInteractiveElement, Styled, Window,
     component::{
-        ActiveTheme,
+        ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
         input::{Input, InputState},
+        switch::Switch,
     },
-    div,
+    div, px,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,10 +18,14 @@ pub(crate) const BUNDLED_HOME_URL: &str = "ox-home://local/home.html";
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    default_url: String,
-    search_engine: String,
+    pub(crate) default_url: String,
+    pub(crate) search_engine: String,
     #[serde(default)]
     local_home_migrated: bool,
+    #[serde(default)]
+    pub(crate) clear_history_on_exit: bool,
+    #[serde(default)]
+    pub(crate) user_agent: String,
 }
 
 impl Default for Config {
@@ -30,11 +34,20 @@ impl Default for Config {
             default_url: BUNDLED_HOME_URL.into(),
             search_engine: "https://www.google.com/search?q=".into(),
             local_home_migrated: true,
+            clear_history_on_exit: false,
+            user_agent: "".into(),
         }
     }
 }
 
 impl Config {
+    pub(crate) fn load_or_default() -> Self {
+        Self::load().unwrap_or_else(|error| {
+            eprintln!("Could not load settings: {error}");
+            Self::default()
+        })
+    }
+
     fn load() -> Result<Self, ConfyError> {
         let mut config: Self = confy::load(SETTINGS_FILE, None)?;
         if !config.local_home_migrated {
@@ -48,61 +61,25 @@ impl Config {
         }
         Ok(config)
     }
-
-    pub fn get(key: &str) -> Result<String, ConfyError> {
-        let mut config = Self::load()?;
-        Ok(config.field(key)?.clone())
-    }
-
-    pub fn set(key: &str, value: &str) -> Result<(), ConfyError> {
-        let mut config = Self::load()?;
-        *config.field(key)? = value.to_owned();
-        confy::store(SETTINGS_FILE, None, &config)
-    }
-
-    /// Restore a setting to its default.
-    pub fn delete(key: &str) -> Result<(), ConfyError> {
-        let mut defaults = Self::default();
-        Self::set(key, defaults.field(key)?)
-    }
-
-    pub(crate) fn get_or_default(key: &str) -> String {
-        Self::get(key).unwrap_or_else(|error| {
-            eprintln!("Could not read setting {key}: {error}");
-            Self::default()
-                .field(key)
-                .expect("known setting key")
-                .clone()
-        })
-    }
-
-    fn field(&mut self, key: &str) -> Result<&mut String, ConfyError> {
-        match key {
-            "default_url" => Ok(&mut self.default_url),
-            "search_engine" => Ok(&mut self.search_engine),
-            _ => Err(ConfyError::GeneralLoadError(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Unknown setting: {key}"),
-            ))),
-        }
-    }
 }
 
 pub struct SettingsWindow {
     default_url: Entity<InputState>,
     search_engine: Entity<InputState>,
+    user_agent: Entity<InputState>,
+    clear_history_on_exit: bool,
     status: Option<String>,
 }
 
 impl SettingsWindow {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = Config::load_or_default();
         Self {
-            default_url: cx.new(|cx| {
-                InputState::new(window, cx).default_value(Config::get_or_default("default_url"))
-            }),
-            search_engine: cx.new(|cx| {
-                InputState::new(window, cx).default_value(Config::get_or_default("search_engine"))
-            }),
+            default_url: cx.new(|cx| InputState::new(window, cx).default_value(config.default_url)),
+            search_engine: cx
+                .new(|cx| InputState::new(window, cx).default_value(config.search_engine)),
+            clear_history_on_exit: config.clear_history_on_exit,
+            user_agent: cx.new(|cx| InputState::new(window, cx).default_value(config.user_agent)),
             status: None,
         }
     }
@@ -111,53 +88,122 @@ impl SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let section = || {
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .p_5()
+                .rounded_xl()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.secondary)
+        };
+        let heading = |title| div().font_weight(FontWeight::SEMIBOLD).child(title);
+        let field = |label, input| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().child(label))
+                .child(Input::new(input))
+        };
+
+        let browsing = section()
+            .child(heading("Browsing"))
+            .child(field("Home page URL", &self.default_url))
+            .child(field("Custom user agent", &self.user_agent))
+            .child(field("Search engine URL prefix", &self.search_engine));
+
+        let privacy = section().child(heading("Privacy")).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().child("Clear history on exit"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("Delete browsing history when you quit the browser."),
+                        ),
+                )
+                .child(
+                    Switch::new("clear-history-on-exit")
+                        .large()
+                        .flex_shrink_0()
+                        .accessibility_label("Clear history on exit")
+                        .checked(self.clear_history_on_exit)
+                        .on_change(cx.listener(|settings, checked, _, cx| {
+                            settings.clear_history_on_exit = *checked;
+                            settings.status = None;
+                            cx.notify();
+                        })),
+                )
+        );
+
+        let save = Button::new("save-settings")
+            .label("Save changes")
+            .primary()
+            .on_click(cx.listener(|settings, _, _, cx| {
+                let config = Config {
+                    default_url: settings.default_url.read(cx).value().to_string(),
+                    search_engine: settings.search_engine.read(cx).value().to_string(),
+                    local_home_migrated: true,
+                    clear_history_on_exit: settings.clear_history_on_exit,
+                    user_agent: settings.user_agent.read(cx).value().to_string(),
+                };
+                settings.status = Some(match confy::store(SETTINGS_FILE, None, &config) {
+                    Ok(()) => "Settings saved.".into(),
+                    Err(error) => format!("Could not save settings: {error}"),
+                });
+                cx.notify();
+            }));
+
         div()
+            .id("settings-scroll")
             .size_full()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_6()
+            .overflow_y_scroll()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(div().text_xl().child("Settings"))
             .child(
                 div()
+                    .mx_auto()
+                    .w_full()
+                    .max_w(px(640.))
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child("Home page URL")
-                    .child(Input::new(&self.default_url)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child("Search engine URL prefix")
-                    .child(Input::new(&self.search_engine)),
-            )
-            .child(
-                Button::new("save-settings")
-                    .label("Save")
-                    .primary()
-                    .on_click(cx.listener(|settings, _, _, cx| {
-                        let config = Config {
-                            default_url: settings.default_url.read(cx).value().to_string(),
-                            search_engine: settings.search_engine.read(cx).value().to_string(),
-                            local_home_migrated: true,
-                        };
-                        settings.status = Some(match confy::store(SETTINGS_FILE, None, &config) {
-                            Ok(()) => "Settings saved.".into(),
-                            Err(error) => format!("Could not save settings: {error}"),
-                        });
-                        cx.notify();
-                    })),
-            )
-            .children(
-                self.status
-                    .iter()
-                    .cloned()
-                    .map(|status| div().child(status)),
+                    .gap_5()
+                    .p_6()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Settings"),
+                    )
+                    .child(browsing)
+                    .child(privacy)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_3()
+                            .children(
+                                self.status
+                                    .iter()
+                                    .cloned()
+                                    .map(|status| div().flex_1().text_sm().child(status)),
+                            )
+                            .child(save),
+                    ),
             )
     }
 }

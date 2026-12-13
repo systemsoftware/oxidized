@@ -55,7 +55,7 @@ const BROWSER_TITLE_BAR_HEIGHT: Pixels = px(44.);
 static BUILT_IN_PROTOCOL: &'static str = "ox://";
 
 fn homepage_url() -> String {
-    let home = Config::get_or_default("default_url");
+    let home = Config::load_or_default().default_url;
     if cfg!(any(target_os = "windows", target_os = "android")) && home == BUNDLED_HOME_URL {
         // Wry rewrites custom protocols to this host on WebView2 and Android.
         "http://ox-home.local/home.html".into()
@@ -71,7 +71,7 @@ fn is_home_url(url: &str, home: &str) -> bool {
 }
 
 fn search_url(text: &str) -> String {
-    let search_engine = Config::get_or_default("search_engine");
+    let search_engine = Config::load_or_default().search_engine;
     let query: String = form_urlencoded::byte_serialize(text.as_bytes()).collect();
     format!("{search_engine}{query}")
 }
@@ -121,7 +121,12 @@ impl Browser {
         }
     }
 
-    fn web_user_agent() -> &'static str {
+    fn web_user_agent() -> String {
+        let user_agent = Config::load_or_default().user_agent;
+        if !user_agent.is_empty() {
+            return user_agent;
+        }
+
         match std::env::consts::OS {
             "windows" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
 
@@ -131,6 +136,7 @@ impl Browser {
 
             _ => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
         }
+        .into()
     }
 
     fn build_tab(window: &mut Window, cx: &mut App, add_to_history: bool) -> wry::Result<Tab> {
@@ -259,6 +265,15 @@ impl Browser {
         cx.notify();
     }
 
+    fn cleanup(&mut self, _cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        if Config::load_or_default().clear_history_on_exit
+            && let Err(error) = self.history_db.execute("DELETE FROM history", [])
+        {
+            eprintln!("Could not clear history on exit: {error}");
+        }
+        std::future::ready(())
+    }
+
     pub fn new(window: &mut Window, cx: &mut App) -> Entity<Self> {
         Theme::sync_system_appearance(Some(window), cx);
         let tab = Self::build_tab(window, cx, true).expect("Failed to create initial tab");
@@ -272,6 +287,7 @@ impl Browser {
         });
 
         cx.new(|cx: &mut Context<Self>| {
+            cx.on_app_quit(Self::cleanup).detach();
             let history_range_subscription =
                 cx.subscribe(&history_range, |_, _, _: &SelectEvent<_>, cx| cx.notify());
             let appearance_subscription = cx.observe_window_appearance(window, |browser, window, cx| {
@@ -770,9 +786,7 @@ impl Render for Browser {
                                 }
 
                                 let bookmarks = get_bookmarks();
-                                if bookmarks.is_empty() {
-                                    menu = menu.item(PopupMenuItem::new("No bookmarks"));
-                                } else {
+                                if !bookmarks.is_empty() {
                                     for (title, url) in bookmarks {
                                         let browser = browser_handle.clone();
                                         menu = menu.item(
@@ -851,6 +865,7 @@ fn main() {
 
     application()
         .with_assets(assets::AllAssets)
+        .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx| {
             init(cx);
 
