@@ -176,7 +176,7 @@ impl Tab {
 
     pub(crate) fn page_title(&self) -> Option<&str> {
         match self.built_in_url.as_deref() {
-            Some(url) if url.trim_end_matches('/') == "rb://history" => Some("History"),
+            Some(url) if url.trim_end_matches('/') == "ox://history" => Some("History"),
             Some(_) => None,
             None if !self.title.is_empty() => Some(self.title.as_ref()),
             None => None,
@@ -201,20 +201,25 @@ pub(crate) fn render_tabbar(browser: &Browser, cx: &Context<Browser>) -> impl In
     div()
         .flex()
         .flex_1()
+        .flex_basis(px(0.))
         .min_w_0()
         .items_center()
         .gap_2()
         .child(
             div()
                 .relative()
+                .flex()
+                .items_center()
                 .flex_1()
+                .flex_basis(px(0.))
                 .min_w_0()
                 .overflow_x_hidden()
                 .child(
                     div()
                         .id("open-tabs")
                         .flex()
-                        .w_full()
+                        .flex_1()
+                        .flex_basis(px(0.))
                         .min_w_0()
                         .items_center()
                         .overflow_x_scroll()

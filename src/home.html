@@ -5,6 +5,7 @@
 
     * {
         color: #000000;
+        font-family: sans-serif;
     }
 
     @media (prefers-color-scheme: dark) {
@@ -17,4 +18,20 @@
     }
 </style>
 
-Home
+
+
+<h1 id="hello"></h1>
+
+
+<script>
+    const time = new Date().getHours();
+    let greeting = "";
+    if (time < 12) {
+        greeting = "Good morning";
+    } else if (time < 18) {
+        greeting = "Good afternoon";
+    } else {
+        greeting = "Good evening";
+    }
+    document.getElementById("hello").innerText = greeting + "!";
+</script>

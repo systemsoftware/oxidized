@@ -805,12 +805,14 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "confy",
+ "dirs 7.0.0",
  "form_urlencoded",
  "gpui-kit",
  "gpui-webview",
  "reqwest",
  "rusqlite",
  "serde",
+ "tempfile",
  "wry",
 ]
 

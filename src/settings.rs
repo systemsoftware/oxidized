@@ -12,8 +12,8 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 
-const SETTINGS_FILE: &str = "rb_settings";
-pub(crate) const BUNDLED_HOME_URL: &str = "rb-home://local/home.html";
+const SETTINGS_FILE: &str = "ox_settings";
+pub(crate) const BUNDLED_HOME_URL: &str = "ox-home://local/home.html";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,7 +40,7 @@ impl Config {
         if !config.local_home_migrated {
             if matches!(
                 config.default_url.as_str(),
-                "https://www.google.com" | "https://www.google.com/"
+                "ox-home://local/home.html" | "ox-home://local/home.html/"
             ) {
                 config.default_url = BUNDLED_HOME_URL.into();
             }

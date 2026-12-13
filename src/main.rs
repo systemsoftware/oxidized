@@ -8,6 +8,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::http_client::Url;
 pub mod prompt;
 mod ac;
+mod database;
 use ac::{AddressBarAutocomplete, fetch_search_suggestions};
 use gpui_kit::base::input::{MoveDown, MoveUp};
 mod settings;
@@ -30,6 +31,8 @@ const HISTORY_RANGES: [(&str, Option<&str>); 5] = [
     ("Last year", Some("-1 year")),
 ];
 
+
+
 struct Browser {
       tabs: Vec<Tab>,
       active_tab: usize,
@@ -49,13 +52,13 @@ struct Browser {
 
 const BROWSER_TITLE_BAR_HEIGHT: Pixels = px(44.);
 
-static BUILT_IN_PROTOCOL: &'static str = "rb://";
+static BUILT_IN_PROTOCOL: &'static str = "ox://";
 
 fn homepage_url() -> String {
     let home = Config::get_or_default("default_url");
     if cfg!(any(target_os = "windows", target_os = "android")) && home == BUNDLED_HOME_URL {
         // Wry rewrites custom protocols to this host on WebView2 and Android.
-        "http://rb-home.local/home.html".into()
+        "http://ox-home.local/home.html".into()
     } else {
         home
     }
@@ -77,7 +80,7 @@ impl Browser {
     fn webview_builder() -> wry::WebViewBuilder<'static> {
         wry::WebViewBuilder::new()
             .with_user_agent(Self::web_user_agent())
-            .with_custom_protocol("rb-home".into(), |_, request| {
+            .with_custom_protocol("ox-home".into(), |_, request| {
                 use std::borrow::Cow;
                 use wry::http::{HeaderValue, Response, StatusCode, header::CONTENT_TYPE};
 
@@ -352,7 +355,7 @@ impl Browser {
                 }
             });
 
-            let history_db = Connection::open("history.db").expect("Failed to open history database");
+            let history_db = database::open("history.db").expect("Failed to open history database");
             history_db.execute(
                 "CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)",
                 [],
@@ -431,11 +434,7 @@ impl Browser {
 }
 
 fn get_bookmarks() -> Vec<(String, String)> {
-    let conn = Connection::open("bookmarks.db").expect("Failed to open bookmarks database");
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS bookmarks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, url TEXT NOT NULL, ts DATETIME DEFAULT CURRENT_TIMESTAMP)",
-        [],
-    ).expect("Failed to create bookmarks table");
+    let conn = database::open("bookmarks.db").expect("Failed to open bookmarks database");
     let mut stmt = conn.prepare("SELECT title, url FROM bookmarks").expect("Failed to prepare statement");
     let rows = stmt.query_map([], |row| {
         Ok((row.get(0)?, row.get(1)?))
@@ -444,7 +443,7 @@ fn get_bookmarks() -> Vec<(String, String)> {
 }
 
 fn bookmark_url(title: &str, url: &str) -> rusqlite::Result<()> {
-    let conn = Connection::open("bookmarks.db")?;
+    let conn = database::open("bookmarks.db")?;
     conn.execute(
         "INSERT INTO bookmarks (title, url) VALUES (?1, ?2)",
         [title, url],
@@ -453,7 +452,7 @@ fn bookmark_url(title: &str, url: &str) -> rusqlite::Result<()> {
 }
 
 fn unbookmark_url(url: &str) -> rusqlite::Result<()> {
-    let conn = Connection::open("bookmarks.db")?;
+    let conn = database::open("bookmarks.db")?;
     conn.execute(
         "DELETE FROM bookmarks WHERE url = ?1",
         [url],
@@ -462,7 +461,7 @@ fn unbookmark_url(url: &str) -> rusqlite::Result<()> {
 }
 
 fn is_bookmarked(url: &str) -> rusqlite::Result<bool> {
-    let conn = Connection::open("bookmarks.db")?;
+    let conn = database::open("bookmarks.db")?;
     let mut stmt = conn.prepare("SELECT COUNT(*) FROM bookmarks WHERE url = ?1")?;
     let count: i64 = stmt.query_row([url], |row| row.get(0))?;
     Ok(count > 0)
@@ -470,7 +469,7 @@ fn is_bookmarked(url: &str) -> rusqlite::Result<bool> {
 
 fn render_built_in_page(url: &str, browser: &Browser, cx: &Context<Browser>) -> impl IntoElement {
     let page = div().id("built-in-page").size_full().overflow_y_scroll().p_6();
-    if url.trim_end_matches('/') != "rb://history" {
+    if url.trim_end_matches('/') != "ox://history" {
         return page.child("Unknown built-in page");
     }
 
@@ -617,6 +616,7 @@ impl Render for Browser {
             .flex()
             .items_center()
             .flex_1()
+            .flex_basis(px(0.))
             .min_w_0()
             .gap_3()
             .pr_3()
@@ -718,7 +718,7 @@ impl Render for Browser {
                         .tooltip("History")
                         .on_click(cx.listener(|browser, _, window, cx| {
                             let tab = &mut browser.tabs[browser.active_tab];
-                            tab.address = "rb://history".into();
+                            tab.address = "ox://history".into();
                             tab.built_in_url = Some(tab.address.clone());
                             browser.show_active_tab(window, cx);
                         })),
@@ -842,6 +842,7 @@ impl Render for Browser {
 }
 
 fn main() {
+    database::initialize().expect("Failed to initialize application databases");
 
     #[cfg(target_os = "windows")]
     unsafe {

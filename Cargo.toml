@@ -7,15 +7,25 @@ edition = "2024"
 gpui-kit = "0.13.0"
 gpui-webview = "0.13.0"
 wry = "0.57"
-rusqlite = { version = "0.44.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["backup", "bundled"] }
 confy = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 base64 = "0.23"
 reqwest = { version = "0.13.5", features = ["blocking", "json", "query"] }
 form_urlencoded = "1"
+dirs = "7.0.0"
+tempfile = "3"
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+[[bin]]
+name = "browser"
+path = "src/main.rs"
+
+[package.metadata.packager]
+product-name = "Oxidized"
+identifier = "com.systemsoftware.oxidized"
