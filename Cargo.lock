@@ -809,10 +809,13 @@ dependencies = [
  "form_urlencoded",
  "gpui-kit",
  "gpui-webview",
+ "mime_guess",
+ "percent-encoding",
  "reqwest",
  "rusqlite",
  "serde",
  "tempfile",
+ "uuid",
  "wry",
 ]
 

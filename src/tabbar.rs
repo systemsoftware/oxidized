@@ -105,14 +105,14 @@ impl Tab {
             .with_visible(false)
             .with_url(&home)
             .with_initialization_script(FAVICON_SCRIPT)
-            .with_ipc_handler(move |request| {
-                if let Some(favicon) = Favicon::from_message(request.body()) {
-                    *reported_favicon.borrow_mut() = Some(favicon);
-                }
-            })
             .with_document_title_changed_handler(move |title| {
                 *reported_title.borrow_mut() = Some(title);
             });
+        let builder = crate::link_menu::install(builder, window, cx, add_to_history, move |body| {
+            if let Some(favicon) = Favicon::from_message(body) {
+                *reported_favicon.borrow_mut() = Some(favicon);
+            }
+        });
         let webview = WebView::build(builder, window, cx)?;
         webview.set_visible(false)?;
         Ok(Self {
@@ -158,6 +158,21 @@ impl Tab {
                 .text_color(color)
                 .into_any_element();
         }
+
+        if Url::parse(&self.last_url).is_ok_and(|url| url.scheme() == "http") {
+            return Icon::new(IconName::TriangleAlert)
+                .small()
+                .text_color(color)
+                .into_any_element();
+        }
+
+           if Url::parse(&self.last_url).is_ok_and(|url| url.scheme() == "file") {
+            return Icon::new(IconName::File)
+                .small()
+                .text_color(color)
+                .into_any_element();
+        }
+
         if let Some(favicon) = &self.favicon
             && let Some(image) = &favicon.image
             && Url::parse(&self.last_url).is_ok_and(|url| url.origin() == favicon.url.origin())

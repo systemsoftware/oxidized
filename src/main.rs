@@ -1,5 +1,5 @@
-use gpui_kit::{base::NavOperation::Pop, component::{
-    ActiveTheme, Disableable, IndexPath, Sizable, TITLE_BAR_HEIGHT, Theme, ThemeMode, TitleBar, button::{Button, ButtonVariants}, menu::PopupMenu, searchable_list::SearchableVec, select::{Select, SelectEvent, SelectState},
+use gpui_kit::{component::{
+    ActiveTheme, Disableable, IndexPath, Sizable, TITLE_BAR_HEIGHT, Theme, ThemeMode, TitleBar, button::{Button, ButtonVariants}, searchable_list::SearchableVec, select::{Select, SelectEvent, SelectState},
 }};
 use gpui_kit::*;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -9,6 +9,7 @@ use gpui_kit::http_client::Url;
 pub mod prompt;
 mod ac;
 mod database;
+mod link_menu;
 #[cfg(target_os = "macos")]
 mod menu;
 use ac::{AddressBarAutocomplete, fetch_search_suggestions};
@@ -82,6 +83,7 @@ impl Browser {
     fn webview_builder() -> wry::WebViewBuilder<'static> {
         wry::WebViewBuilder::new()
             .with_user_agent(Self::web_user_agent())
+            .with_autoplay(true)
             .with_custom_protocol("ox-home".into(), |_, request| {
                 use std::borrow::Cow;
                 use wry::http::{HeaderValue, Response, StatusCode, header::CONTENT_TYPE};
@@ -195,7 +197,17 @@ impl Browser {
     }
 
     fn open_tab(&mut self, window: &mut Window, cx: &mut Context<Self>, add_to_history: bool) {
-        match Self::build_tab(window, cx, add_to_history, None) {
+        self.open_tab_at(window, cx, add_to_history, None);
+    }
+
+    fn open_tab_at(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        add_to_history: bool,
+        url: Option<&str>,
+    ) {
+        match Self::build_tab(window, cx, add_to_history, url) {
             Ok(tab) => {
                 self.tabs.push(tab);
                 self.activate_tab(self.tabs.len() - 1, window, cx);
@@ -252,6 +264,7 @@ impl Browser {
         let builder = Self::webview_builder()
             .with_visible(!self.webview_popup_open())
             .with_url(homepage_url());
+        let builder = link_menu::install(builder, window, cx, true, |_| {});
         match WebView::build(builder, window, cx) {
             Ok(webview) => {
                 if self.webview_popup_open()
@@ -279,7 +292,6 @@ impl Browser {
     }
 
     fn sync_webview_popup_visibility(&self, cx: &mut Context<Self>) {
-        // Native webviews are painted above GPUI popups on this backend.
         let showing_page = !self.webview_popup_open();
         let tab = &self.tabs[self.active_tab];
         Self::set_tab_visibility(tab, showing_page && tab.built_in_url.is_none(), cx);
@@ -318,20 +330,25 @@ impl Browser {
         std::future::ready(())
     }
 
-    fn new(window: &mut Window, cx: &mut App, saved_urls: &[String]) -> (Entity<Self>, bool) {
+    fn new(
+        window: &mut Window,
+        cx: &mut App,
+        initial_urls: &[String],
+        add_to_history: bool,
+    ) -> (Entity<Self>, bool) {
         Theme::sync_system_appearance(Some(window), cx);
-        let restored = saved_urls.iter()
-            .map(|url| Self::build_tab(window, cx, true, Some(url)))
+        let restored = initial_urls.iter()
+            .map(|url| Self::build_tab(window, cx, add_to_history, Some(url)))
             .collect::<wry::Result<Vec<_>>>();
         let (mut tabs, restored) = match restored {
             Ok(tabs) => (tabs, true),
             Err(error) => {
-                eprintln!("Could not reopen saved tabs: {error}");
+                eprintln!("Could not open initial tabs: {error}");
                 (Vec::new(), false)
             }
         };
         if tabs.is_empty() {
-            tabs.push(Self::build_tab(window, cx, true, None).expect("Failed to create initial tab"));
+            tabs.push(Self::build_tab(window, cx, add_to_history, None).expect("Failed to create initial tab"));
         }
         let tab = &tabs[0];
         Self::set_tab_visibility(tab, tab.built_in_url.is_none(), cx);
@@ -516,7 +533,7 @@ fn get_bookmarks() -> Vec<(String, String)> {
     rows.collect::<rusqlite::Result<Vec<_>>>().unwrap_or_default()
 }
 
-fn bookmark_url(title: &str, url: &str) -> rusqlite::Result<()> {
+pub fn bookmark_url(title: &str, url: &str) -> rusqlite::Result<()> {
     let conn = database::open("bookmarks.db")?;
     conn.execute(
         "INSERT INTO bookmarks (title, url) VALUES (?1, ?2)",
@@ -525,7 +542,7 @@ fn bookmark_url(title: &str, url: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn unbookmark_url(url: &str) -> rusqlite::Result<()> {
+pub fn unbookmark_url(url: &str) -> rusqlite::Result<()> {
     let conn = database::open("bookmarks.db")?;
     conn.execute(
         "DELETE FROM bookmarks WHERE url = ?1",
@@ -755,13 +772,27 @@ impl Render for Browser {
                             .disabled(built_in)
                             .on_click(cx.listener(|browser, _, _, cx| browser.reload_tab(cx))),
                     ).child(
-                        Button::new("Settings")
+                        Button::new("Mute")
                             .ghost()
                             .small()
-                            .icon(IconName::Settings)
-                            .tooltip("Settings")
-                            .on_click(move |_, _, cx| open_settings(cx)),
-                    ).child(
+                            .icon(IconName::VolumeX)
+                            .tooltip("Mute")
+                            .on_click(cx.listener(move |browser, _, _window, cx| {
+                                browser.tabs[browser.active_tab].webview.update(cx, |webview, _cx| {
+                                    
+                                    let js = r#"
+    window.__isMuted = !window.__isMuted;
+    document.querySelectorAll('audio, video').forEach(el => {
+        el.muted = window.__isMuted;
+    });
+"#;
+
+webview.evaluate_script(js).unwrap();
+                                    
+                                });
+                            })
+                    )
+                ).child(
                         Button::new("Home")
                             .ghost()
                             .small()
@@ -769,7 +800,7 @@ impl Render for Browser {
                             .tooltip("Home")
                             .disabled(built_in)
                             .on_click(cx.listener(move |browser, _, window, cx| {
-                                let default_url = homepage_url();
+                                let default_url: String = homepage_url();
                                 home_webview.update(cx, |view, _| view.load_url(&default_url));
                                 browser.tabs[browser.active_tab].address = SharedString::default();
                                 browser.input.update(cx, |input, cx| input.set_value("", window, cx));
@@ -805,7 +836,7 @@ impl Render for Browser {
                                     menu = menu.item(
                                         PopupMenuItem::new("Remove Bookmark")
                                             .on_click(move |_, _, cx| {
-                                                let _ = browser.update(cx, |browser, cx| {
+                                                let _ = browser.update(cx, |_browser, cx| {
                                                     if let Err(error) = unbookmark_url(&url) {
                                                         eprintln!("Could not remove bookmark: {error}");
                                                     }
@@ -927,14 +958,20 @@ fn close_browser_window(window: &mut Window, cx: &mut App) {
     }
 }
 
-fn open_browser(cx: &mut App, restore_session: bool) {
+enum BrowserLaunch {
+    Startup,
+    #[cfg(target_os = "macos")]
+    Blank,
+    Link { url: Url, add_to_history: bool },
+}
+
+fn open_browser(cx: &mut App, launch: BrowserLaunch) {
     let mut options = TitleBar::window_options();
     if let Some(titlebar) = &mut options.titlebar {
         #[cfg(target_os = "macos")]
         {
             titlebar.title = Some("Oxidized".into());
         }
-        // Center the native macOS controls in the taller browser title bar.
         let inset = px(9.) + (BROWSER_TITLE_BAR_HEIGHT - TITLE_BAR_HEIGHT) / 2.;
         titlebar.traffic_light_position = Some(point(px(9.), inset));
     }
@@ -943,7 +980,7 @@ fn open_browser(cx: &mut App, restore_session: bool) {
     }
     open_window(options, cx, move |window, cx| {
         window.on_window_should_close(cx, |_, cx| !quit_if_last_window(cx));
-        let saved_urls = if restore_session {
+        let saved_urls = if matches!(launch, BrowserLaunch::Startup) {
             database::saved_tabs().unwrap_or_else(|error| {
                 eprintln!("Could not read saved tabs: {error}");
                 None
@@ -951,7 +988,12 @@ fn open_browser(cx: &mut App, restore_session: bool) {
         } else {
             None
         };
-        let (browser, restored) = Browser::new(window, cx, saved_urls.as_deref().unwrap_or_default());
+        let (browser, restored) = match launch {
+            BrowserLaunch::Link { url, add_to_history } => {
+                Browser::new(window, cx, &[url.to_string()], add_to_history)
+            }
+            _ => Browser::new(window, cx, saved_urls.as_deref().unwrap_or_default(), true),
+        };
         if restored && saved_urls.is_some()
             && let Err(error) = database::delete_saved_tabs()
         {
@@ -963,22 +1005,46 @@ fn open_browser(cx: &mut App, restore_session: bool) {
 }
 
 fn main() {
+    use std::{cell::Cell, rc::Rc};
+
     database::initialize().expect("Failed to initialize application databases");
+
+    let startup_url = Rc::new(Cell::new(None));
 
     #[cfg(target_os = "windows")]
     unsafe {
         std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "true");
     }
 
-    application()
+    let app = application()
         .with_assets(assets::AllAssets)
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx| {
-            init(cx);
+        .with_quit_mode(QuitMode::LastWindowClosed);
 
-            #[cfg(target_os = "macos")]
-            menu::init(cx);
+    let pending_url = Rc::clone(&startup_url);
+    app.on_open_urls(move |urls| {
+        let url = pending_url
+            .take()
+            .or_else(|| urls.iter().find_map(|raw_url| raw_url.parse::<Url>().ok()));
+        pending_url.set(url);
+    });
 
-            open_browser(cx, true);
+    app.run(move |cx| {
+        init(cx);
+
+        #[cfg(target_os = "macos")]
+        menu::init(cx);
+
+        let url = startup_url.take().or_else(|| {
+            std::env::args()
+                .skip(1)
+                .filter(|arg| arg.starts_with("http://") || arg.starts_with("https://"))
+                .find_map(|arg| arg.parse::<Url>().ok())
         });
+
+        if let Some(url) = url {
+            open_browser(cx, BrowserLaunch::Link { url, add_to_history: true });
+        } else {
+            open_browser(cx, BrowserLaunch::Startup);
+        }
+    });
 }

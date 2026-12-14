@@ -18,7 +18,6 @@ pub struct PromptWindow {
 }
 
 impl PromptWindow {
-    /// Open a prompt and deliver its text, or `None` if the window is dismissed.
     pub fn open(
         cx: &mut App,
         title: impl Into<SharedString>,
