@@ -2,7 +2,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::http_client::Url;
 use gpui_kit::{
     assets::IconName,
@@ -16,8 +16,7 @@ use gpui_kit::{
 };
 use gpui_webview::WebView;
 
-use crate::Browser;
-
+use crate::{Browser, database};
 
 // Read the site's icon inside its own WebView and rasterize it at toolbar size.
 const FAVICON_SCRIPT: &str = r#"
@@ -87,6 +86,8 @@ pub(crate) struct Tab {
     pending_title: Rc<RefCell<Option<String>>>,
     favicon: Option<Favicon>,
     pending_favicon: Rc<RefCell<Option<Favicon>>>,
+    #[cfg(target_os = "macos")]
+    _permissions: crate::web_permissions::Delegates,
 }
 
 impl Tab {
@@ -103,7 +104,6 @@ impl Tab {
         let reported_favicon = pending_favicon.clone();
         let builder = builder
             .with_visible(false)
-            .with_url(&home)
             .with_initialization_script(FAVICON_SCRIPT)
             .with_document_title_changed_handler(move |title| {
                 *reported_title.borrow_mut() = Some(title);
@@ -115,6 +115,9 @@ impl Tab {
         });
         let webview = WebView::build(builder, window, cx)?;
         webview.set_visible(false)?;
+        #[cfg(target_os = "macos")]
+        let permissions = crate::web_permissions::Delegates::install(webview.raw(), add_to_history);
+        webview.raw().load_url(&home)?;
         Ok(Self {
             webview: cx.new(|_| webview),
             built_in_url: None,
@@ -125,6 +128,8 @@ impl Tab {
             pending_title,
             favicon: None,
             pending_favicon,
+            #[cfg(target_os = "macos")]
+            _permissions: permissions,
         })
     }
 
@@ -166,7 +171,7 @@ impl Tab {
                 .into_any_element();
         }
 
-           if Url::parse(&self.last_url).is_ok_and(|url| url.scheme() == "file") {
+        if Url::parse(&self.last_url).is_ok_and(|url| url.scheme() == "file") {
             return Icon::new(IconName::File)
                 .small()
                 .text_color(color)
@@ -206,6 +211,99 @@ impl Tab {
             None => self.title.clone(),
         }
     }
+}
+
+fn favicon_menu(
+    menu: PopupMenu,
+    page_url: &str,
+    webview: WeakEntity<WebView>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let clipboard_url = page_url.to_owned();
+    let menu = menu.item(
+        PopupMenuItem::new("Copy page URL").on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(clipboard_url.clone()));
+        }),
+    );
+
+    let Ok(url) = Url::parse(page_url) else {
+        return menu;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return menu;
+    }
+    let origin = url.origin().ascii_serialization();
+    let permissions = match database::permissions_for(&origin) {
+        Ok(permissions) => permissions,
+        Err(error) => {
+            eprintln!("Could not read site permissions: {error}");
+            return menu.item(PopupMenuItem::new("Site permissions unavailable").disabled(true));
+        }
+    };
+
+    if !permissions
+        .iter()
+        .any(|(permission, _)| permission.is_supported())
+    {
+        return menu;
+    }
+    menu.submenu(
+        "Site permissions",
+        window,
+        cx,
+        move |mut menu, window, cx| {
+            for &(permission, allowed) in &permissions {
+                if !permission.is_supported() {
+                    continue;
+                }
+                let origin = origin.clone();
+                let webview = webview.clone();
+                menu = menu.submenu(permission.label(), window, cx, move |mut menu, _, _| {
+                    let mut choices = vec![("Allow", Some(true)), ("Block", Some(false))];
+                    if matches!(
+                        permission,
+                        database::SitePermission::Camera
+                            | database::SitePermission::Microphone
+                            | database::SitePermission::Location
+                    ) {
+                        choices.insert(0, ("Ask", None));
+                    }
+                    for (label, value) in choices {
+                        let origin = origin.clone();
+                        let webview = webview.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(allowed == value)
+                                .on_click(move |_, _, cx| {
+                                    let saved = match value {
+                                        Some(allowed) => {
+                                            database::set_permission(&origin, permission, allowed)
+                                        }
+                                        None => database::clear_permission(&origin, permission),
+                                    };
+                                    if let Err(error) = saved {
+                                        eprintln!("Could not save site permission: {error}");
+                                        return;
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    if let Some(view) = webview.upgrade() {
+                                        crate::web_permissions::apply_change(
+                                            view.read(cx).raw(),
+                                            &origin,
+                                            permission,
+                                            value.unwrap_or(false),
+                                        );
+                                    }
+                                }),
+                        );
+                    }
+                    menu
+                });
+            }
+            menu
+        },
+    )
 }
 
 pub(crate) fn render_tabbar(browser: &Browser, cx: &Context<Browser>) -> impl IntoElement {
@@ -265,6 +363,10 @@ pub(crate) fn render_tabbar(browser: &Browser, cx: &Context<Browser>) -> impl In
                                         theme.danger.opacity(0.),
                                     )
                                 };
+                                let page_url = tab.last_url.clone();
+                                let webview = tab.webview.downgrade();
+                                let menu_browser = browser_handle.clone();
+                                let on_close_browser = browser_handle.clone();
                                 return address_slot.child(
                                     Input::new(&browser.input)
                                         .small()
@@ -273,7 +375,41 @@ pub(crate) fn render_tabbar(browser: &Browser, cx: &Context<Browser>) -> impl In
                                         .rounded_lg()
                                         .bg(active_surface)
                                         .border_color(border_color)
-                                        .prefix(tab.render_favicon(accent))
+                                        .prefix(
+                                            Button::new("tab-favicon")
+                                                .small()
+                                                .ghost()
+                                                .child(tab.render_favicon(theme.muted_foreground))
+                                                .dropdown_caret(false)
+                                                .dropdown_menu(move |menu, window, cx| {
+                                                    let entity = cx.entity();
+                                                    let id = entity.entity_id();
+                                                    let _ = menu_browser.update(cx, |browser, cx| {
+                                                        browser.favicon_menu = Some(id);
+                                                        browser.sync_webview_popup_visibility(cx);
+                                                    });
+                                                    let browser = menu_browser.clone();
+                                                    let restore = move |cx: &mut App| {
+                                                        let _ = browser.update(cx, |browser, cx| {
+                                                            if browser.favicon_menu == Some(id) {
+                                                                browser.favicon_menu = None;
+                                                                browser.sync_webview_popup_visibility(cx);
+                                                            }
+                                                        });
+                                                    };
+                                                    cx.on_release(move |_, cx| cx.defer(restore)).detach();
+                                                    favicon_menu(menu, &page_url, webview.clone(), window, cx)
+                                                })
+                                                .on_open_change(move |open, _, cx| {
+                                                    if !open {
+                                                        let _ = on_close_browser.update(cx, |browser, cx| {
+                                                            if browser.favicon_menu.take().is_some() {
+                                                                browser.sync_webview_popup_visibility(cx);
+                                                            }
+                                                        });
+                                                    }
+                                                }),
+                                        )
                                         .suffix(close),
                                 );
                             }

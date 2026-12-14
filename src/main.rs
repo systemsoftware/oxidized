@@ -16,6 +16,8 @@ use ac::{AddressBarAutocomplete, fetch_search_suggestions};
 use gpui_kit::base::input::{MoveDown, MoveUp};
 mod settings;
 mod tabbar;
+#[cfg(target_os = "macos")]
+mod web_permissions;
 use gpui_webview::WebView;
 use tabbar::Tab;
 use settings::{BUNDLED_HOME_URL, Config, SettingsWindow};
@@ -50,6 +52,7 @@ struct Browser {
       _address_sync: Task<()>,
       side_panel: Option<Entity<WebView>>,
       new_tab_menu: Option<EntityId>,
+      favicon_menu: Option<EntityId>,
       bookmarks_menu_open: bool,
 }
 
@@ -261,9 +264,7 @@ impl Browser {
             return;
         }
 
-        let builder = Self::webview_builder()
-            .with_visible(!self.webview_popup_open())
-            .with_url(homepage_url());
+        let builder = Self::webview_builder().with_visible(!self.webview_popup_open());
         let builder = link_menu::install(builder, window, cx, true, |_| {});
         match WebView::build(builder, window, cx) {
             Ok(webview) => {
@@ -275,7 +276,16 @@ impl Browser {
                 if let Err(error) = webview.set_theme(Self::web_theme(window)) {
                     eprintln!("Could not update split view appearance: {error}");
                 }
-                self.side_panel = Some(cx.new(|_| webview));
+                #[cfg(target_os = "macos")]
+                let permissions = web_permissions::Delegates::install(webview.raw(), true);
+                if let Err(error) = webview.raw().load_url(&homepage_url()) {
+                    eprintln!("Could not load the split view: {error}");
+                }
+                self.side_panel = Some(cx.new(|_cx| {
+                    #[cfg(target_os = "macos")]
+                    _cx.on_release(move |_, _| drop(permissions)).detach();
+                    webview
+                }));
                 cx.notify();
             }
             Err(error) => eprintln!("Could not open split view: {error}"),
@@ -288,7 +298,7 @@ impl Browser {
     }
 
     fn webview_popup_open(&self) -> bool {
-        self.new_tab_menu.is_some() || self.bookmarks_menu_open
+        self.new_tab_menu.is_some() || self.favicon_menu.is_some() || self.bookmarks_menu_open
     }
 
     fn sync_webview_popup_visibility(&self, cx: &mut Context<Self>) {
@@ -509,6 +519,7 @@ impl Browser {
                 tab_scroll: ScrollHandle::new(),
                 side_panel: None,
                 new_tab_menu: None,
+                favicon_menu: None,
                 bookmarks_menu_open: false,
                 input,
                 autocomplete: AddressBarAutocomplete::default(),
@@ -1005,11 +1016,14 @@ fn open_browser(cx: &mut App, launch: BrowserLaunch) {
 }
 
 fn main() {
-    use std::{cell::Cell, rc::Rc};
+    use std::{cell::RefCell, rc::Rc};
+
+    fn web_link(raw: &str) -> Option<Url> {
+        let url = Url::parse(raw).ok()?;
+        matches!(url.scheme(), "http" | "https").then_some(url)
+    }
 
     database::initialize().expect("Failed to initialize application databases");
-
-    let startup_url = Rc::new(Cell::new(None));
 
     #[cfg(target_os = "windows")]
     unsafe {
@@ -1020,12 +1034,25 @@ fn main() {
         .with_assets(assets::AllAssets)
         .with_quit_mode(QuitMode::LastWindowClosed);
 
-    let pending_url = Rc::clone(&startup_url);
-    app.on_open_urls(move |urls| {
-        let url = pending_url
-            .take()
-            .or_else(|| urls.iter().find_map(|raw_url| raw_url.parse::<Url>().ok()));
-        pending_url.set(url);
+    let pending = Rc::new(RefCell::new(Vec::new()));
+    let running = Rc::new(RefCell::new(None::<AsyncApp>));
+    app.on_open_urls({
+        let pending = Rc::clone(&pending);
+        let running = Rc::clone(&running);
+        move |urls| {
+            let links = urls.iter().filter_map(|url| web_link(url)).collect::<Vec<_>>();
+            if let Some(app) = running.borrow().as_ref() {
+                app.spawn(async move |cx| {
+                    cx.update(|cx| {
+                        for url in links {
+                            open_browser(cx, BrowserLaunch::Link { url, add_to_history: true });
+                        }
+                    });
+                }).detach();
+            } else {
+                pending.borrow_mut().extend(links);
+            }
+        }
     });
 
     app.run(move |cx| {
@@ -1034,17 +1061,17 @@ fn main() {
         #[cfg(target_os = "macos")]
         menu::init(cx);
 
-        let url = startup_url.take().or_else(|| {
-            std::env::args()
-                .skip(1)
-                .filter(|arg| arg.starts_with("http://") || arg.starts_with("https://"))
-                .find_map(|arg| arg.parse::<Url>().ok())
-        });
+        *running.borrow_mut() = Some(cx.to_async());
+        let mut links = pending.take();
+        if links.is_empty() {
+            links.extend(std::env::args().skip(1).filter_map(|arg| web_link(&arg)));
+        }
 
-        if let Some(url) = url {
-            open_browser(cx, BrowserLaunch::Link { url, add_to_history: true });
-        } else {
+        if links.is_empty() {
             open_browser(cx, BrowserLaunch::Startup);
+        }
+        for url in links {
+            open_browser(cx, BrowserLaunch::Link { url, add_to_history: true });
         }
     });
 }

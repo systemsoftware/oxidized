@@ -128,7 +128,11 @@ pub(crate) fn install<'a>(
     let prefix = format!("{token}\n");
     builder
         .with_initialization_script_for_main_only(script, false)
-        .with_new_window_req_handler(move |value, _| {
+        .with_new_window_req_handler(move |value, _features| {
+            #[cfg(target_os = "macos")]
+            if crate::web_permissions::popup_blocked(&_features.opener.webview) {
+                return NewWindowResponse::Deny;
+            }
             let Some(url) = web_url(&value) else {
                 return NewWindowResponse::Allow;
             };

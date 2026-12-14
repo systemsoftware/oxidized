@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSCameraUsageDescription</key>
+    <string>Oxidized uses the camera when you allow a website to access it.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Oxidized uses the microphone when you allow a website to access it.</string>
+    <key>NSLocationUsageDescription</key>
+    <string>Oxidized uses your location when you allow a website to access it.</string>
+</dict>
+</plist>
