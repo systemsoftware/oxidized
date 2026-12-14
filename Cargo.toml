@@ -29,3 +29,7 @@ path = "src/main.rs"
 [package.metadata.packager]
 product-name = "Oxidized"
 identifier = "com.systemsoftware.oxidized"
+icons = [
+"icons/mac.icns",
+"icons/win.ico"
+]

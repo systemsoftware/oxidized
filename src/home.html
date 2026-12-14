@@ -1,12 +1,37 @@
 <style>
     body {
         background-color: #f0f0f0;
+        overflow: hidden;
     }
 
     * {
         color: #000000;
         font-family: sans-serif;
     }
+
+
+.searchbox {
+    width: 100%;
+    max-width: 400px;
+    border:#000000 1px solid;
+    border-radius: 5px 0 0 5px;
+    height: 30px;
+    background-color: #ffffff00;
+    padding:5px;
+    margin-right:0;
+}
+
+.searchbutton {
+    width: 100%;
+    max-width: 400px;
+    border-radius: 0 5px 5px 0;
+    font-size:medium;
+    height: 30px;
+    background-color: #000000;
+    padding:5px;
+    border:none;
+    margin-left:0;
+}
 
     @media (prefers-color-scheme: dark) {
         body {
@@ -15,12 +40,34 @@
         * {
             color: #ffffff;
         }
+        .searchbox {
+            border: #d3d3d3 1px solid;
+        }
+        .searchbutton {
+           background-color: #d3d3d3;
+           color: #000000;
+        }
     }
+    .parent {
+  display: grid;
+  place-items: center;
+  height: 100vh;
+}
+
 </style>
 
+<div class="parent">
+    <div>
+    <div>
+        <h1 id="hello"></h1>
+    </div>
+    <div style="display: flex; align-items: center; gap: 0px;">
+    <input class="searchbox" type="text" placeholder="What are you looking for?" style="min-width: 0;">
+    <button class="searchbutton" onclick="search()" style="width: 40px; flex: 0 0 40px;">→</button>
+    </div>
+    </div>
+</div>
 
-
-<h1 id="hello"></h1>
 
 
 <script>
@@ -34,4 +81,22 @@
         greeting = "Good evening";
     }
     document.getElementById("hello").innerText = greeting + "!";
+
+    const searchInput = document.querySelector('.searchbox');
+    searchInput.addEventListener('keypress', function(event) {
+        if (event.key === 'Enter') {
+            search();
+        }
+    });
+
+    const search = () => {
+        const query = searchInput.value.trim();
+        if (query) {
+            if (query.startsWith('http://') || query.startsWith('https://')) {
+                window.location.href = query
+            } else {
+                window.location.href = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+            }
+        }
+    };
 </script>

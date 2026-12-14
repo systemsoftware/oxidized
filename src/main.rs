@@ -9,6 +9,8 @@ use gpui_kit::http_client::Url;
 pub mod prompt;
 mod ac;
 mod database;
+#[cfg(target_os = "macos")]
+mod menu;
 use ac::{AddressBarAutocomplete, fetch_search_suggestions};
 use gpui_kit::base::input::{MoveDown, MoveUp};
 mod settings;
@@ -139,12 +141,27 @@ impl Browser {
         .into()
     }
 
-    fn build_tab(window: &mut Window, cx: &mut App, add_to_history: bool) -> wry::Result<Tab> {
+    fn build_tab(
+        window: &mut Window,
+        cx: &mut App,
+        add_to_history: bool,
+        url: Option<&str>,
+    ) -> wry::Result<Tab> {
         let builder = Self::webview_builder()
             .with_devtools(true)
             .with_back_forward_navigation_gestures(true);
         let builder = builder.with_incognito(!add_to_history);
-        let tab = Tab::new(builder, homepage_url(), add_to_history, window, cx)?;
+        let home = homepage_url();
+        let url = url.unwrap_or(&home);
+        let built_in = url.starts_with(BUILT_IN_PROTOCOL);
+        let page = if built_in { home.as_str() } else { url };
+        let mut tab = Tab::new(builder, page.to_owned(), add_to_history, window, cx)?;
+        if built_in {
+            tab.built_in_url = Some(url.to_owned().into());
+        }
+        if !is_home_url(url, &home) {
+            tab.address = url.to_owned().into();
+        }
         if let Err(error) = tab.webview.read(cx).set_theme(Self::web_theme(window)) {
             eprintln!("Could not update webview appearance: {error}");
         }
@@ -178,7 +195,7 @@ impl Browser {
     }
 
     fn open_tab(&mut self, window: &mut Window, cx: &mut Context<Self>, add_to_history: bool) {
-        match Self::build_tab(window, cx, add_to_history) {
+        match Self::build_tab(window, cx, add_to_history, None) {
             Ok(tab) => {
                 self.tabs.push(tab);
                 self.activate_tab(self.tabs.len() - 1, window, cx);
@@ -215,6 +232,15 @@ impl Browser {
                 self.active_tab -= 1;
             }
             cx.notify();
+        }
+    }
+
+    fn reload_tab(&self, cx: &App) {
+        let tab = &self.tabs[self.active_tab];
+        if tab.built_in_url.is_none()
+            && let Err(error) = tab.webview.read(cx).raw().reload()
+        {
+            eprintln!("Could not reload: {error}");
         }
     }
 
@@ -265,19 +291,50 @@ impl Browser {
         cx.notify();
     }
 
-    fn cleanup(&mut self, _cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
-        if Config::load_or_default().clear_history_on_exit
+    fn cleanup(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        let config = Config::load_or_default();
+        if config.clear_history_on_exit
             && let Err(error) = self.history_db.execute("DELETE FROM history", [])
         {
             eprintln!("Could not clear history on exit: {error}");
         }
+
+        if config.save_state_on_exit {
+            let urls: Vec<_> = self.tabs.iter()
+                .filter(|tab| tab.add_to_history)
+                .filter_map(|tab| {
+                    if let Some(url) = &tab.built_in_url {
+                        return Some(url.to_string());
+                    }
+
+                    tab.webview.read(cx).raw().url().ok().filter(|url| !url.is_empty())
+                })
+                .collect();
+            if !urls.is_empty() && let Err(error) = database::save_tabs(&urls) {
+                eprintln!("Could not save open tabs: {error}");
+            }
+        }
+
         std::future::ready(())
     }
 
-    pub fn new(window: &mut Window, cx: &mut App) -> Entity<Self> {
+    fn new(window: &mut Window, cx: &mut App, saved_urls: &[String]) -> (Entity<Self>, bool) {
         Theme::sync_system_appearance(Some(window), cx);
-        let tab = Self::build_tab(window, cx, true).expect("Failed to create initial tab");
-        Self::set_tab_visibility(&tab, true, cx);
+        let restored = saved_urls.iter()
+            .map(|url| Self::build_tab(window, cx, true, Some(url)))
+            .collect::<wry::Result<Vec<_>>>();
+        let (mut tabs, restored) = match restored {
+            Ok(tabs) => (tabs, true),
+            Err(error) => {
+                eprintln!("Could not reopen saved tabs: {error}");
+                (Vec::new(), false)
+            }
+        };
+        if tabs.is_empty() {
+            tabs.push(Self::build_tab(window, cx, true, None).expect("Failed to create initial tab"));
+        }
+        let tab = &tabs[0];
+        Self::set_tab_visibility(tab, tab.built_in_url.is_none(), cx);
         let input = cx.new(|cx| InputState::new(window, cx).default_value(tab.address.clone()));
 
         let history_range = cx.new(|cx| {
@@ -286,7 +343,7 @@ impl Browser {
             SelectState::new(options, Some(IndexPath::default()), window, cx)
         });
 
-        cx.new(|cx: &mut Context<Self>| {
+        let browser = cx.new(|cx: &mut Context<Self>| {
             cx.on_app_quit(Self::cleanup).detach();
             let history_range_subscription =
                 cx.subscribe(&history_range, |_, _, _: &SelectEvent<_>, cx| cx.notify());
@@ -430,7 +487,7 @@ impl Browser {
                 }
             });
             Self {
-                tabs: vec![tab],
+                tabs,
                 active_tab: 0,
                 tab_scroll: ScrollHandle::new(),
                 side_panel: None,
@@ -445,7 +502,8 @@ impl Browser {
                 _appearance_subscription: appearance_subscription,
                 _address_sync: address_sync,
             }
-        })
+        });
+        (browser, restored)
     }
 }
 
@@ -580,7 +638,6 @@ impl Render for Browser {
         let tab = &self.tabs[self.active_tab];
         let back_webview = tab.webview.clone();
         let forward_webview = tab.webview.clone();
-        let reload_webview = tab.webview.clone();
         let home_webview = tab.webview.clone();
         let current_url = tab.address.clone();
         let theme = cx.theme();
@@ -696,23 +753,14 @@ impl Render for Browser {
                             .icon(IconName::RotateCw)
                             .tooltip("Reload")
                             .disabled(built_in)
-                            .on_click(move |_, _, cx| {
-                                if let Err(error) = reload_webview.read(cx).raw().reload() {
-                                    eprintln!("Could not reload: {error}");
-                                }
-                            }),
+                            .on_click(cx.listener(|browser, _, _, cx| browser.reload_tab(cx))),
                     ).child(
                         Button::new("Settings")
                             .ghost()
                             .small()
                             .icon(IconName::Settings)
                             .tooltip("Settings")
-                            .on_click(move |_, _, cx| {
-                                open_window(WindowOptions::default(), cx, |window, cx| {
-                                    cx.new(|cx| SettingsWindow::new(window, cx))
-                                })
-                                .detach_and_log_err(cx);
-                            }),
+                            .on_click(move |_, _, cx| open_settings(cx)),
                     ).child(
                         Button::new("Home")
                             .ghost()
@@ -843,6 +891,7 @@ impl Render for Browser {
             .size_full()
             .child(
                 TitleBar::new()
+                    .on_close_window(|_, window, cx| close_browser_window(window, cx))
                     .h(BROWSER_TITLE_BAR_HEIGHT)
                     .bg(theme.background)
                     .border_color(theme.border)
@@ -853,6 +902,64 @@ impl Render for Browser {
             })
             .child(content)
     }
+}
+
+fn open_settings(cx: &mut App) {
+    open_window(WindowOptions::default(), cx, |window, cx| {
+        cx.new(|cx| SettingsWindow::new(window, cx))
+    })
+    .detach_and_log_err(cx);
+}
+
+fn quit_if_last_window(cx: &mut App) -> bool {
+    if cx.windows().len() == 1 {
+        // Keep the browser alive until the quit handler can read its open tabs.
+        cx.defer(|cx| cx.quit());
+        true
+    } else {
+        false
+    }
+}
+
+fn close_browser_window(window: &mut Window, cx: &mut App) {
+    if !quit_if_last_window(cx) {
+        window.remove_window();
+    }
+}
+
+fn open_browser(cx: &mut App, restore_session: bool) {
+    let mut options = TitleBar::window_options();
+    if let Some(titlebar) = &mut options.titlebar {
+        #[cfg(target_os = "macos")]
+        {
+            titlebar.title = Some("Oxidized".into());
+        }
+        // Center the native macOS controls in the taller browser title bar.
+        let inset = px(9.) + (BROWSER_TITLE_BAR_HEIGHT - TITLE_BAR_HEIGHT) / 2.;
+        titlebar.traffic_light_position = Some(point(px(9.), inset));
+    }
+    if cfg!(target_os = "linux") {
+        options.window_decorations = Some(WindowDecorations::Client);
+    }
+    open_window(options, cx, move |window, cx| {
+        window.on_window_should_close(cx, |_, cx| !quit_if_last_window(cx));
+        let saved_urls = if restore_session {
+            database::saved_tabs().unwrap_or_else(|error| {
+                eprintln!("Could not read saved tabs: {error}");
+                None
+            })
+        } else {
+            None
+        };
+        let (browser, restored) = Browser::new(window, cx, saved_urls.as_deref().unwrap_or_default());
+        if restored && saved_urls.is_some()
+            && let Err(error) = database::delete_saved_tabs()
+        {
+            eprintln!("Could not delete saved tabs: {error}");
+        }
+        browser
+    })
+    .detach_and_log_err(cx);
 }
 
 fn main() {
@@ -869,15 +976,9 @@ fn main() {
         .run(|cx| {
             init(cx);
 
-            let mut options = TitleBar::window_options();
-            if let Some(titlebar) = &mut options.titlebar {
-                // Center the native macOS controls in the taller browser title bar.
-                let inset = px(9.) + (BROWSER_TITLE_BAR_HEIGHT - TITLE_BAR_HEIGHT) / 2.;
-                titlebar.traffic_light_position = Some(point(px(9.), inset));
-            }
-            if cfg!(target_os = "linux") {
-                options.window_decorations = Some(WindowDecorations::Client);
-            }
-            open_window(options, cx, Browser::new).detach_and_log_err(cx);
+            #[cfg(target_os = "macos")]
+            menu::init(cx);
+
+            open_browser(cx, true);
         });
 }

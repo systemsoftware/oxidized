@@ -24,6 +24,7 @@ pub struct Config {
     local_home_migrated: bool,
     #[serde(default)]
     pub(crate) clear_history_on_exit: bool,
+    pub(crate) save_state_on_exit: bool,
     #[serde(default)]
     pub(crate) user_agent: String,
 }
@@ -35,6 +36,7 @@ impl Default for Config {
             search_engine: "https://www.google.com/search?q=".into(),
             local_home_migrated: true,
             clear_history_on_exit: false,
+            save_state_on_exit: false,
             user_agent: "".into(),
         }
     }
@@ -68,6 +70,7 @@ pub struct SettingsWindow {
     search_engine: Entity<InputState>,
     user_agent: Entity<InputState>,
     clear_history_on_exit: bool,
+    save_state_on_exit: bool,
     status: Option<String>,
 }
 
@@ -79,6 +82,7 @@ impl SettingsWindow {
             search_engine: cx
                 .new(|cx| InputState::new(window, cx).default_value(config.search_engine)),
             clear_history_on_exit: config.clear_history_on_exit,
+            save_state_on_exit: config.save_state_on_exit,
             user_agent: cx.new(|cx| InputState::new(window, cx).default_value(config.user_agent)),
             status: None,
         }
@@ -113,7 +117,27 @@ impl Render for SettingsWindow {
             .child(heading("Browsing"))
             .child(field("Home page URL", &self.default_url))
             .child(field("Custom user agent", &self.user_agent))
-            .child(field("Search engine URL prefix", &self.search_engine));
+            .child(field("Search engine URL prefix", &self.search_engine))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(div().text_sm().child("Save open tabs on exit"))
+                    .child(
+                        Switch::new("save-state-on-exit")
+                            .large()
+                            .flex_shrink_0()
+                            .accessibility_label("Save open tabs on exit")
+                            .checked(self.save_state_on_exit)
+                            .on_change(cx.listener(|settings, checked, _, cx| {
+                                settings.save_state_on_exit = *checked;
+                                settings.status = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
 
         let privacy = section().child(heading("Privacy")).child(
             div()
@@ -158,6 +182,7 @@ impl Render for SettingsWindow {
                     search_engine: settings.search_engine.read(cx).value().to_string(),
                     local_home_migrated: true,
                     clear_history_on_exit: settings.clear_history_on_exit,
+                    save_state_on_exit: settings.save_state_on_exit,
                     user_agent: settings.user_agent.read(cx).value().to_string(),
                 };
                 settings.status = Some(match confy::store(SETTINGS_FILE, None, &config) {
