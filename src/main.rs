@@ -320,7 +320,7 @@ impl Browser {
                     eprintln!("Could not update split view appearance: {error}");
                 }
                 #[cfg(target_os = "macos")]
-                let permissions = web_permissions::Delegates::install(webview.raw(), true);
+                let permissions = web_permissions::Delegates::install(webview.raw(), true, window.to_async(cx));
                 if let Err(error) = webview.raw().load_url(&homepage_url()) {
                     eprintln!("Could not load the split view: {error}");
                 }

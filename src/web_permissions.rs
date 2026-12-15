@@ -1,11 +1,11 @@
 use std::ptr::NonNull;
 
 use block2::{Block, RcBlock};
-use gpui_kit::http_client::Url;
+use gpui_kit::{AsyncWindowContext, http_client::Url};
 use objc2::{
     DefinedClass, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel},
+    runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel},
     sel,
 };
 use objc2_app_kit::{
@@ -21,7 +21,10 @@ use objc2_web_kit::{
 };
 use wry::WebViewExtMacOS;
 
-use crate::database::{self, SitePermission};
+use crate::{
+    database::{self, SitePermission},
+    prompt::PromptWindow,
+};
 
 fn origin(value: &str) -> Option<String> {
     let url = Url::parse(value).ok()?;
@@ -128,9 +131,20 @@ fn request_permission(
     alert.beginSheetModalForWindow_completionHandler(&window, Some(&completion));
 }
 
+fn javascript_dialog(view: &WKWebView, frame: &WKFrameInfo, message: &NSString) -> Retained<NSAlert> {
+    let source = unsafe { frame.securityOrigin() };
+    let title = security_origin(&source).unwrap_or_else(|| "JavaScript".into());
+    let alert = NSAlert::new(view.mtm());
+    alert.setMessageText(&NSString::from_str(&title));
+    alert.setInformativeText(message);
+    alert.addButtonWithTitle(&NSString::from_str("OK"));
+    alert
+}
+
 struct SiteUiState {
     previous: Retained<ProtocolObject<dyn WKUIDelegate>>,
     persist: bool,
+    window: AsyncWindowContext,
 }
 
 fn external_navigation(view: &WKWebView, action: &WKNavigationAction) -> bool {
@@ -229,6 +243,83 @@ define_class!(
 
     unsafe impl NSObjectProtocol for SiteUiDelegate {}
     unsafe impl WKUIDelegate for SiteUiDelegate {
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn javascript_alert(
+            &self,
+            view: &WKWebView,
+            message: &NSString,
+            frame: &WKFrameInfo,
+            reply: &Block<dyn Fn()>,
+        ) {
+            let Some(window) = view.window() else {
+                reply.call(());
+                return;
+            };
+            let alert = javascript_dialog(view, frame, message);
+            let reply = reply.copy();
+            let completion = RcBlock::new(move |_| reply.call(()));
+            alert.beginSheetModalForWindow_completionHandler(&window, Some(&completion));
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn javascript_confirm(
+            &self,
+            view: &WKWebView,
+            message: &NSString,
+            frame: &WKFrameInfo,
+            reply: &Block<dyn Fn(Bool)>,
+        ) {
+            let Some(window) = view.window() else {
+                reply.call((Bool::NO,));
+                return;
+            };
+            let alert = javascript_dialog(view, frame, message);
+            alert
+                .addButtonWithTitle(&NSString::from_str("Cancel"))
+                .setKeyEquivalent(&NSString::from_str("\u{1b}"));
+            let reply = reply.copy();
+            let completion = RcBlock::new(move |response| {
+                reply.call((Bool::new(response == NSAlertFirstButtonReturn),));
+            });
+            alert.beginSheetModalForWindow_completionHandler(&window, Some(&completion));
+        }
+
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn javascript_prompt(
+            &self,
+            _: &WKWebView,
+            message: &NSString,
+            default_text: Option<&NSString>,
+            frame: &WKFrameInfo,
+            reply: &Block<dyn Fn(*mut NSString)>,
+        ) {
+            let source = unsafe { frame.securityOrigin() };
+            let title = security_origin(&source).unwrap_or_else(|| "JavaScript Prompt".into());
+            let message = message.to_string();
+            let default_text = default_text.map(ToString::to_string).unwrap_or_default();
+            let reply = reply.copy();
+
+            // Enter GPUI after the WebKit callback returns to the event loop.
+            self.ivars()
+                .window
+                .spawn(async move |cx| {
+                    let completion = reply.clone();
+                    let opened = cx.update(move |_, cx| {
+                        PromptWindow::open(cx, title, message, default_text, move |value, _| {
+                            let value = value.map(|text| NSString::from_str(text.as_ref()));
+                            let result = value.as_ref().map_or(std::ptr::null_mut(), |text| {
+                                Retained::as_ptr(text).cast_mut()
+                            });
+                            completion.call((result,));
+                        });
+                    });
+                    if opened.is_err() {
+                        reply.call((std::ptr::null_mut(),));
+                    }
+                })
+                .detach();
+        }
+
         #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
         fn media_permission(
             &self,
@@ -349,13 +440,17 @@ pub(crate) struct Delegates {
 }
 
 impl Delegates {
-    pub(crate) fn install(webview: &wry::WebView, persist: bool) -> Self {
+    pub(crate) fn install(
+        webview: &wry::WebView,
+        persist: bool,
+        window: AsyncWindowContext,
+    ) -> Self {
         let view = webview.webview();
         let mtm = view.mtm();
         unsafe {
             let ui = view.UIDelegate().map(|previous| {
                 let delegate: Retained<SiteUiDelegate> = msg_send![
-                    super(SiteUiDelegate::alloc(mtm).set_ivars(SiteUiState { previous, persist })),
+                    super(SiteUiDelegate::alloc(mtm).set_ivars(SiteUiState { previous, persist, window })),
                     init
                 ];
                 view.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));

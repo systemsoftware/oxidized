@@ -96,7 +96,11 @@ impl Tab {
         let webview = WebView::build(builder, window, cx)?;
         webview.set_visible(false)?;
         #[cfg(target_os = "macos")]
-        let permissions = crate::web_permissions::Delegates::install(webview.raw(), add_to_history);
+        let permissions = crate::web_permissions::Delegates::install(
+            webview.raw(),
+            add_to_history,
+            window.to_async(cx),
+        );
         webview.raw().load_url(&home)?;
         Ok(Self {
             webview: cx.new(|_| webview),

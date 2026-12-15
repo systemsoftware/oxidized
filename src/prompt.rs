@@ -1,6 +1,8 @@
+use std::{cell::RefCell, rc::Rc};
+
 use gpui_kit::{
     App, AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, Styled, Subscription, TaskExt, TitlebarOptions, Window, WindowBounds,
+    Render, SharedString, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
     WindowOptions,
     component::{
         ActiveTheme,
@@ -43,7 +45,9 @@ impl PromptWindow {
             ..Default::default()
         };
 
-        open_window(options, cx, move |window, cx| {
+        let on_complete = Rc::new(RefCell::new(Some(on_complete)));
+        let on_release = on_complete.clone();
+        let opening = open_window(options, cx, move |window, cx| {
             let input = cx.new(|cx| {
                 let input = InputState::new(window, cx).default_value(initial_value);
                 input.focus(window, cx);
@@ -58,7 +62,9 @@ impl PromptWindow {
                     });
                 cx.on_release(move |prompt, cx| {
                     let value = prompt.submitted.take();
-                    cx.defer(move |cx| on_complete(value, cx));
+                    if let Some(on_complete) = on_release.borrow_mut().take() {
+                        cx.defer(move |cx| on_complete(value, cx));
+                    }
                 })
                 .detach();
                 Self {
@@ -68,8 +74,16 @@ impl PromptWindow {
                     _input_subscription: input_subscription,
                 }
             })
+        });
+        cx.spawn(async move |cx| {
+            if let Err(error) = opening.await {
+                eprintln!("Could not open prompt: {error}");
+                if let Some(on_complete) = on_complete.borrow_mut().take() {
+                    cx.update(|cx| on_complete(None, cx));
+                }
+            }
         })
-        .detach_and_log_err(cx);
+        .detach();
     }
 
     pub fn value(&self, cx: &App) -> SharedString {

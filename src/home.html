@@ -33,6 +33,18 @@
     margin-left:0;
 }
 
+
+#shortcuts a {
+    text-decoration: none;
+    color: inherit;
+    padding: 5px 10px;
+    border-radius: 5px;
+    transition: background-color 0.3s;
+    background-color: #e0e0e0;
+    color: #000000;
+}
+
+
     @media (prefers-color-scheme: dark) {
         body {
             background-color: #1e1e1e;
@@ -47,11 +59,35 @@
            background-color: #d3d3d3;
            color: #000000;
         }
+
+        #shortcuts a {
+            background-color: #333333;
+            color: #ffffff;
+        }
     }
     .parent {
   display: grid;
   place-items: center;
   height: 100vh;
+}
+
+#addShortcutButton {
+    padding: 5px 10px;
+    border: none;
+    border-radius: 5px;
+    background:none;
+    cursor: pointer;
+    text-align: center;
+    display: block;
+}
+
+/* horizontal layout for shortcuts */
+#shortcuts {
+    padding-top:10px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
 }
 
 </style>
@@ -65,12 +101,52 @@
     <input class="searchbox" type="text" placeholder="What are you looking for?" style="min-width: 0;">
     <button class="searchbutton" onclick="search()" style="width: 40px; flex: 0 0 40px;">→</button>
     </div>
+    <div id="shortcuts"></div>
     </div>
 </div>
 
 
 
 <script>
+
+    const addShortcut = (name, url) => {
+        const shortcut = document.createElement('a');
+        shortcut.href = url;
+        shortcut.textContent = name;
+        shortcut.style.display = 'block';
+
+        shortcut.oncontextmenu = (e) => {
+            e.preventDefault();
+            if (confirm(`Are you sure you want to delete the shortcut "${name}"?`)) {
+                let _existing = localStorage.getItem("shortcuts") || "[]";
+                const existing = JSON.parse(_existing);
+                const updated = existing.filter(s => s.name !== name || s.url !== url);
+                localStorage.setItem("shortcuts", JSON.stringify(updated));
+                shortcut.remove();
+
+                if (updated.length === 0) {
+                    document.getElementById("addShortcutButton").textContent = "Add your first shortcut";
+                }
+
+            }
+        };
+
+        document.getElementById("shortcuts").insertBefore(shortcut, document.getElementById("addShortcutButton"));
+    };
+
+    const saveShortcut = () => {
+        const name = prompt("Enter the name of the shortcut:");
+        if (name === null) return;
+        const url = prompt("Enter the URL of the shortcut:");
+        if (url === null) return;
+        let _existing = localStorage.getItem("shortcuts") || "[]";
+        const existing = JSON.parse(_existing);
+        existing.push({ name, url });
+        localStorage.setItem("shortcuts", JSON.stringify(existing));
+        addShortcut(name, url);
+        document.getElementById("addShortcutButton").textContent = "+";
+    }
+
     const time = new Date().getHours();
     let greeting = "";
     if (time < 12) {
@@ -98,5 +174,16 @@
                 window.location.href = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
             }
         }
+    };
+
+    window.onload = () => {
+        const shortcuts = JSON.parse(localStorage.getItem("shortcuts") || "[]");
+        const shortcutsAddButton = document.createElement('button');
+        shortcutsAddButton.textContent = shortcuts.length > 0 ? "+" : "Add your first shortcut";
+        shortcutsAddButton.onclick = saveShortcut;
+        shortcutsAddButton.id = "addShortcutButton";
+        
+        shortcuts.forEach(shortcut => addShortcut(shortcut.name, shortcut.url));
+        document.getElementById("shortcuts").appendChild(shortcutsAddButton);
     };
 </script>
