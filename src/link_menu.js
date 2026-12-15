@@ -10,18 +10,44 @@
         menu = undefined;
     }
 
+    function httpUrl(value, base) {
+        if (value == null || !URL.canParse(value, base)) return;
+        const url = new URL(value, base);
+        if (url.protocol === "https:" || url.protocol === "http:") return url;
+    }
+
+    async function downloadImage(url) {
+        try {
+            const response = await fetch(url, { credentials: "include" });
+            if (!response.ok) throw new Error("Image request failed");
+            const blob = await response.blob();
+            if (!blob.type.startsWith("image/") || blob.size > 32 * 1024 * 1024) {
+                throw new Error("Image cannot be transferred from the page");
+            }
+            const reader = new FileReader();
+            reader.onload = () => {
+                send(token + "\nimage-data\n" + url.href + "\n" + reader.result);
+            };
+            reader.onerror = () => send(token + "\ndownload-image\n" + url.href);
+            reader.readAsDataURL(blob);
+        } catch {
+            send(token + "\ndownload-image\n" + url.href);
+        }
+    }
+
     window.addEventListener("contextmenu", event => {
         dismiss();
         if (!event.isTrusted || event.defaultPrevented || event.shiftKey) return;
 
-        const link = event.composedPath().find(node =>
+        const path = event.composedPath();
+        const link = path.find(node =>
             node instanceof Element && node.matches("a[href], area[href]")
         );
-        if (!link) return;
-        const href = link.getAttribute("href");
-        if (!URL.canParse(href, link.baseURI)) return;
-        const url = new URL(href, link.baseURI);
-        if (url.protocol !== "https:" && url.protocol !== "http:") return;
+        const image = path.find(node => node instanceof HTMLImageElement);
+        const linkUrl = httpUrl(link?.getAttribute("href"), link?.baseURI);
+        const imageSource = image?.currentSrc || image?.src;
+        const imageUrl = imageSource ? new URL(imageSource, image.baseURI) : undefined;
+        if (!linkUrl && !imageUrl) return;
 
         event.preventDefault();
         menu = document.createElement("div");
@@ -41,19 +67,30 @@
         `);
         shadow.adoptedStyleSheets = [sheet];
         const actions = document.createElement("div");
-        actions.setAttribute("aria-label", "Link actions");
-        const buttons = [
-            ["tab", "Open in New Tab"],
-            ["window", "Open in New Window"],
-            ["copy", "Copy Link"],
-            ['download', 'Download Link'],
-        ].map(([action, label]) => {
+        actions.setAttribute("aria-label", imageUrl ? "Image actions" : "Link actions");
+        const items = [];
+        if (imageUrl) {
+            items.push(["download-image", "Download Image", imageUrl]);
+        }
+        if (linkUrl) {
+            items.push(
+                ["tab", "Open in New Tab", linkUrl],
+                ["window", "Open in New Window", linkUrl],
+                ["copy", "Copy Link", linkUrl],
+                ["download", "Download Link", linkUrl],
+            );
+        }
+        const buttons = items.map(([action, label, url]) => {
             const button = document.createElement("button");
             button.textContent = label;
             button.addEventListener("click", click => {
                 if (!click.isTrusted) return;
                 dismiss();
-                send(token + "\n" + action + "\n" + url.href);
+                if (action === "download-image") {
+                    downloadImage(url);
+                } else {
+                    send(token + "\n" + action + "\n" + url.href);
+                }
             });
             actions.append(button);
             return button;
@@ -61,7 +98,7 @@
         shadow.append(actions);
         (document.fullscreenElement || document.documentElement).append(menu);
 
-        const anchor = link.getBoundingClientRect();
+        const anchor = (imageUrl ? image : link).getBoundingClientRect();
         const x = event.clientX || anchor.left;
         const y = event.clientY || anchor.bottom;
         const bounds = menu.getBoundingClientRect();

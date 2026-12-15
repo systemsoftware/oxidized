@@ -29,6 +29,7 @@ actions!(
         ZoomOut,
         ZoomReset,
         History,
+        ReopenLastClosedTab,
     ]
 );
 
@@ -58,6 +59,7 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("cmd--", ZoomOut, None),
         KeyBinding::new("cmd-0", ZoomReset, None),
         KeyBinding::new("cmd-y", History, None),
+        KeyBinding::new("cmd-shift-t", ReopenLastClosedTab, None),
     ]);
 
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -70,6 +72,13 @@ pub(crate) fn init(cx: &mut App) {
     on_browser_action::<History>(cx, |browser, window, cx| {
         browser.open_tab_at(window, cx, true, Some("ox://history"));
         window.focus(&browser.input.read(cx).focus_handle(cx), cx);
+    });
+        on_browser_action::<ReopenLastClosedTab>(cx, |browser, window, cx| {
+        if browser.last_opened_url.is_none() {
+            return;
+        }
+        let url = browser.last_opened_url.take().unwrap();
+        browser.open_tab_at(window, cx, true, Some(&url));
     });
     on_browser_action::<ZoomIn>(cx, |browser, _, cx| {
         zoom_active_tab(browser, cx, |zoom| zoom + 0.1);
@@ -125,6 +134,8 @@ pub(crate) fn init(cx: &mut App) {
             MenuItem::action("New Window", NewWindow),
             MenuItem::action("New Tab", NewTab),
             MenuItem::action("New Private Tab", NewPrivateTab),
+            MenuItem::separator(),
+            MenuItem::action("Reopen Closed Tab", ReopenLastClosedTab),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseTab),
             MenuItem::action("Close Window", CloseWindow),

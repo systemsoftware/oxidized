@@ -16,36 +16,16 @@ use gpui_kit::{
 };
 use gpui_webview::WebView;
 
+use crate::prompt::PromptWindow;
 use crate::{Browser, database};
 
-// Read the site's icon inside its own WebView and rasterize it at toolbar size.
-const FAVICON_SCRIPT: &str = r#"
-window.addEventListener("load", async () => {
-    if (!["http:", "https:"].includes(location.protocol)) return;
-    const candidates = [...document.querySelectorAll('link[rel~="icon"][href]')]
-        .map(link => link.href);
-    candidates.push(new URL("/favicon.ico", location.origin).href);
+const FAVICON_SCRIPT: &str = include_str!("./favicon.js");
 
-    for (const candidate of candidates) {
-        const url = new URL(candidate);
-        if (url.origin !== location.origin && url.protocol !== "data:") continue;
-        try {
-            const icon = new Image();
-            icon.src = url.href;
-            await icon.decode();
-            const canvas = document.createElement("canvas");
-            canvas.width = canvas.height = 24;
-            canvas.getContext("2d").drawImage(icon, 0, 0, 24, 24);
-            const png = canvas.toDataURL("image/png").split(",")[1];
-            window.ipc.postMessage("favicon\n" + location.href + "\n" + png);
-            return;
-        } catch {
-            // Try the next candidate if this image cannot be decoded or read.
-        }
-    }
-    window.ipc.postMessage("favicon\n" + location.href + "\n");
-}, { once: true });
-"#;
+const HIGHLIGHT_SCRIPT: &str = include_str!("./highlight.js");
+
+fn highlight_script(query: &str) -> &'static str {
+    HIGHLIGHT_SCRIPT.replace("FIND_QUERY", query).clone().leak()
+}
 
 struct Favicon {
     url: Url,
@@ -87,7 +67,7 @@ pub(crate) struct Tab {
     favicon: Option<Favicon>,
     pending_favicon: Rc<RefCell<Option<Favicon>>>,
     #[cfg(target_os = "macos")]
-    _permissions: crate::web_permissions::Delegates,
+    _permissions: crate::web_permissions::Delegates
 }
 
 impl Tab {
@@ -129,7 +109,7 @@ impl Tab {
             favicon: None,
             pending_favicon,
             #[cfg(target_os = "macos")]
-            _permissions: permissions,
+            _permissions: permissions
         })
     }
 
@@ -224,6 +204,43 @@ fn favicon_menu(
     let menu = menu.item(
         PopupMenuItem::new("Copy page URL").on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(clipboard_url.clone()));
+        }),
+    );
+
+    let mute_webview = webview.clone();
+    let menu = menu.item(
+        PopupMenuItem::new("Toggle mute").on_click(move |_, _, cx| {
+            let js = r#"
+    window.__isMuted = !window.__isMuted;
+    document.querySelectorAll('audio, video').forEach(el => {
+        el.muted = window.__isMuted;
+    });
+"#;
+
+            if let Some(view) = mute_webview.upgrade() {
+                if let Err(error) = view.read(cx).evaluate_script(js) {
+                    eprintln!("Could not execute mute toggle script: {error}");
+                }
+            }
+        }),
+    );
+
+    let find_in_page_webview = webview.clone();
+    let menu = menu.item(
+        PopupMenuItem::new("Find in page").on_click(move |_, _, cx| {
+            let webview = find_in_page_webview.clone();
+            if webview.upgrade().is_none() {
+                return;
+            }
+
+            PromptWindow::open(cx, "Find in page", "", "", move |query, cx| {
+                if let Some(text) = query.as_deref()
+                    && let Some(view) = webview.upgrade()
+                    && let Err(error) = view.read(cx).evaluate_script(highlight_script(text))
+                {
+                    eprintln!("Could not execute find in page script: {error}");
+                } 
+            });
         }),
     );
 

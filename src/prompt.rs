@@ -72,8 +72,12 @@ impl PromptWindow {
         .detach_and_log_err(cx);
     }
 
+    pub fn value(&self, cx: &App) -> SharedString {
+        self.input.read(cx).value()
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.submitted = Some(self.input.read(cx).value());
+        self.submitted = Some(self.value(cx));
         window.remove_window();
     }
 }

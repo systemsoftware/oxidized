@@ -54,6 +54,7 @@ struct Browser {
       new_tab_menu: Option<EntityId>,
       favicon_menu: Option<EntityId>,
       bookmarks_menu_open: bool,
+      last_opened_url: Option<String>,
 }
 
 const BROWSER_TITLE_BAR_HEIGHT: Pixels = px(44.);
@@ -63,7 +64,6 @@ static BUILT_IN_PROTOCOL: &'static str = "ox://";
 fn homepage_url() -> String {
     let home = Config::load_or_default().default_url;
     if cfg!(any(target_os = "windows", target_os = "android")) && home == BUNDLED_HOME_URL {
-        // Wry rewrites custom protocols to this host on WebView2 and Android.
         "http://ox-home.local/home.html".into()
     } else {
         home
@@ -226,6 +226,9 @@ impl Browser {
     }
 
     fn close_tab(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+
+        self.last_opened_url = Some(self.tabs[self.active_tab].address.clone().into());
+
         let Some(index) = self.tabs.iter().position(|tab| tab.webview.entity_id() == id) else {
             return;
         };
@@ -529,6 +532,7 @@ impl Browser {
                 _input_subscription: input_subscription,
                 _appearance_subscription: appearance_subscription,
                 _address_sync: address_sync,
+                last_opened_url: None,
             }
         });
         (browser, restored)
@@ -783,27 +787,6 @@ impl Render for Browser {
                             .disabled(built_in)
                             .on_click(cx.listener(|browser, _, _, cx| browser.reload_tab(cx))),
                     ).child(
-                        Button::new("Mute")
-                            .ghost()
-                            .small()
-                            .icon(IconName::VolumeX)
-                            .tooltip("Mute")
-                            .on_click(cx.listener(move |browser, _, _window, cx| {
-                                browser.tabs[browser.active_tab].webview.update(cx, |webview, _cx| {
-                                    
-                                    let js = r#"
-    window.__isMuted = !window.__isMuted;
-    document.querySelectorAll('audio, video').forEach(el => {
-        el.muted = window.__isMuted;
-    });
-"#;
-
-webview.evaluate_script(js).unwrap();
-                                    
-                                });
-                            })
-                    )
-                ).child(
                         Button::new("Home")
                             .ghost()
                             .small()

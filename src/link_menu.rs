@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui_kit::{App, ClipboardItem, Window, base::Root, http_client::Url};
 use percent_encoding::percent_decode_str;
 use reqwest::{
@@ -60,36 +61,99 @@ fn disposition_filename(header: &str) -> Option<String> {
     filename
 }
 
-fn suggested_filename(response: &Response) -> String {
-    let mut name = response
-        .headers()
-        .get(CONTENT_DISPOSITION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(disposition_filename)
-        .or_else(|| {
-            let segment = response.url().path_segments()?.next_back()?;
-            safe_filename(&percent_decode_str(segment).decode_utf8().ok()?)
-        })
-        .unwrap_or_else(|| "download".to_owned());
-    if std::path::Path::new(&name).extension().is_none()
-        && let Some(content_type) = response.headers().get(CONTENT_TYPE)
-        && let Ok(content_type) = content_type.to_str()
-        && let Some(mime) = content_type.split(';').next()
-        && let Some(extensions) = mime_guess::get_mime_extensions_str(mime.trim())
-        && let Some(extension) = extensions.first()
+fn url_filename(url: &Url) -> Option<String> {
+    let segment = url.path_segments()?.next_back()?;
+    safe_filename(&percent_decode_str(segment).decode_utf8().ok()?)
+}
+
+fn filename_with_type(mut name: String, mime: &str, image: bool) -> String {
+    let path = std::path::Path::new(&name);
+    let extension = path.extension().and_then(|value| value.to_str());
+    let mime = mime.split(';').next().unwrap_or_default().trim();
+    if let Some(extensions) = mime_guess::get_mime_extensions_str(mime)
+        && let Some(preferred) = extensions.first()
+        && (extension.is_none()
+            || (image
+                && !extensions.iter().any(|candidate| {
+                    extension.is_some_and(|value| value.eq_ignore_ascii_case(candidate))
+                })))
     {
+        if image
+            && extension.is_some()
+            && let Some(stem) = path.file_stem().and_then(|value| value.to_str())
+        {
+            name.truncate(stem.len());
+        }
         name.push('.');
-        name.push_str(extension);
+        name.push_str(preferred);
     }
     name
 }
 
-async fn download_url(url: Url, cx: &mut gpui_kit::AsyncWindowContext) -> gpui_kit::Result<()> {
-    let executor = cx.background_executor().clone();
-    let mut response = executor
+fn response_type(response: &Response) -> &str {
+    response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+}
+
+async fn download_url(
+    url: Url,
+    image: bool,
+    cx: &mut gpui_kit::AsyncWindowContext,
+) -> gpui_kit::Result<()> {
+    let response = cx
+        .background_executor()
         .spawn(async move { reqwest::blocking::get(url)?.error_for_status() })
         .await?;
-    let filename = suggested_filename(&response);
+    let mime = response_type(&response);
+    if image && !mime.starts_with("image/") {
+        return Err(std::io::Error::other("The server did not return an image").into());
+    }
+    let name = response
+        .headers()
+        .get(CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(disposition_filename)
+        .or_else(|| url_filename(response.url()))
+        .unwrap_or_else(|| "download".to_owned());
+    let filename = filename_with_type(name, mime, image);
+    save_download(response, filename, cx).await
+}
+
+async fn save_image_data(
+    value: &str,
+    cx: &mut gpui_kit::AsyncWindowContext,
+) -> gpui_kit::Result<()> {
+    let invalid = || std::io::Error::other("Invalid image data");
+    let (source, data) = value.split_once('\n').ok_or_else(invalid)?;
+    let (mime, encoded) = data
+        .strip_prefix("data:")
+        .and_then(|data| data.split_once(";base64,"))
+        .filter(|(mime, encoded)| {
+            mime.starts_with("image/") && encoded.len() <= (32 * 1024 * 1024 + 2) / 3 * 4
+        })
+        .ok_or_else(invalid)?;
+    let name = web_url(source)
+        .as_ref()
+        .and_then(url_filename)
+        .unwrap_or_else(|| "image".to_owned());
+    let filename = filename_with_type(name, mime, true);
+    let encoded = encoded.to_owned();
+    let image = cx
+        .background_executor()
+        .spawn(async move { STANDARD.decode(encoded) })
+        .await?;
+    save_download(std::io::Cursor::new(image), filename, cx).await
+}
+
+async fn save_download(
+    mut response: impl std::io::Read + Send + 'static,
+    filename: String,
+    cx: &mut gpui_kit::AsyncWindowContext,
+) -> gpui_kit::Result<()> {
+    let executor = cx.background_executor().clone();
     let directory = dirs::download_dir()
         .or_else(dirs::home_dir)
         .unwrap_or(std::env::current_dir()?);
@@ -107,7 +171,7 @@ async fn download_url(url: Url, cx: &mut gpui_kit::AsyncWindowContext) -> gpui_k
             let mut file = tempfile::NamedTempFile::new_in(
                 directory.unwrap_or_else(|| std::path::Path::new(".")),
             )?;
-            response.copy_to(file.as_file_mut())?;
+            std::io::copy(&mut response, file.as_file_mut())?;
             file.persist(path)?;
             Ok(())
         })
@@ -160,15 +224,27 @@ pub(crate) fn install<'a>(
             let Some((action, value)) = message.split_once('\n') else {
                 return;
             };
+            if action == "image-data" {
+                let value = value.to_owned();
+                source
+                    .spawn(async move |cx| {
+                        if let Err(error) = save_image_data(&value, cx).await {
+                            eprintln!("Could not save image: {error}");
+                        }
+                    })
+                    .detach();
+                return;
+            }
             let Some(url) = web_url(value) else {
                 return;
             };
             let action = action.to_owned();
             source
                 .spawn(async move |cx| {
-                    if action == "download" {
-                        if let Err(error) = download_url(url, cx).await {
-                            eprintln!("Could not download link: {error}");
+                    if matches!(action.as_str(), "download" | "download-image") {
+                        if let Err(error) = download_url(url, action == "download-image", cx).await
+                        {
+                            eprintln!("Could not download: {error}");
                         }
                         return;
                     }
