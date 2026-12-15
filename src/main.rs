@@ -61,6 +61,46 @@ const BROWSER_TITLE_BAR_HEIGHT: Pixels = px(44.);
 
 static BUILT_IN_PROTOCOL: &'static str = "ox://";
 
+use addr::parse_domain_name;
+use url::{Host};
+
+fn resolve_omnibox_input(raw_input: &str) -> String {
+    let input = raw_input.trim();
+
+    // Check if the user already provided an explicit scheme
+    if let Ok(parsed) = Url::parse(input) {
+        if matches!(parsed.scheme(), "http" | "https" | "file" | "data" | "ftp" | "about") {
+            return parsed.into();
+        }
+    }
+
+    // Try prepending "https://" to see if it parses as a valid web destination
+    if !input.contains(' ') {
+        let with_scheme = format!("https://{}", input);
+        if let Ok(parsed) = Url::parse(&with_scheme) {
+            let is_navigable = match parsed.host() {
+                Some(Host::Domain(domain)) => {
+                    domain == "localhost"
+                        || parse_domain_name(domain)
+                            .map(|d| d.has_known_suffix())
+                            .unwrap_or(false)
+                }
+                // Direct IPv4 or IPv6 addresses
+                Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)) => true,
+                None => false,
+            };
+
+            if is_navigable {
+                return parsed.into();
+            }
+        }
+    }
+
+    // Fall back to searching if the input doesn't look like a valid URL
+    search_url(input)
+}
+
+
 fn homepage_url() -> String {
     let home = Config::load_or_default().default_url;
     if cfg!(any(target_os = "windows", target_os = "android")) && home == BUNDLED_HOME_URL {
@@ -437,11 +477,7 @@ impl Browser {
                             browser.input.update(cx, |input, cx| input.set_value(address.to_owned(), window, cx));
                         } else {
                             tab.built_in_url = None;
-                            let url = if address.starts_with("http://") || address.starts_with("https://") {
-                                address.to_owned()
-                            } else {
-                                search_url(address)
-                            };
+                            let url = resolve_omnibox_input(address);
                             if is_home_url(&url, &homepage_url()) {
                                 tab.address = SharedString::default();
                                 browser.input.update(cx, |input, cx| input.set_value("", window, cx));
