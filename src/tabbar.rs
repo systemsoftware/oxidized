@@ -101,7 +101,7 @@ impl Tab {
             add_to_history,
             window.to_async(cx),
         );
-        webview.raw().load_url(&home)?;
+        crate::load_page(&webview, &home)?;
         Ok(Self {
             webview: cx.new(|_| webview),
             built_in_url: None,

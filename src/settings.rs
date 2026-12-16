@@ -27,6 +27,8 @@ pub struct Config {
     pub(crate) save_state_on_exit: bool,
     #[serde(default)]
     pub(crate) user_agent: String,
+    pub(crate) record_history: bool,
+    pub(crate) gpc: bool,
 }
 
 impl Default for Config {
@@ -38,6 +40,8 @@ impl Default for Config {
             clear_history_on_exit: false,
             save_state_on_exit: false,
             user_agent: "".into(),
+            record_history: true,
+            gpc: false,
         }
     }
 }
@@ -71,6 +75,8 @@ pub struct SettingsWindow {
     user_agent: Entity<InputState>,
     clear_history_on_exit: bool,
     save_state_on_exit: bool,
+    record_history: bool,
+    gpc: bool,
     status: Option<String>,
 }
 
@@ -81,6 +87,8 @@ impl SettingsWindow {
             default_url: cx.new(|cx| InputState::new(window, cx).default_value(config.default_url)),
             search_engine: cx
                 .new(|cx| InputState::new(window, cx).default_value(config.search_engine)),
+            record_history: config.record_history,
+            gpc: config.gpc,
             clear_history_on_exit: config.clear_history_on_exit,
             save_state_on_exit: config.save_state_on_exit,
             user_agent: cx.new(|cx| InputState::new(window, cx).default_value(config.user_agent)),
@@ -139,7 +147,7 @@ impl Render for SettingsWindow {
                     ),
             );
 
-        let privacy = section().child(heading("Privacy")).child(
+        let privacy_row = |label, description, toggle: Switch| {
             div()
                 .flex()
                 .items_center()
@@ -151,27 +159,52 @@ impl Render for SettingsWindow {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_sm().child("Clear history on exit"))
+                        .child(div().text_sm().child(label))
                         .child(
                             div()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("Delete browsing history when you quit the browser."),
+                                .child(description),
                         ),
                 )
-                .child(
-                    Switch::new("clear-history-on-exit")
-                        .large()
-                        .flex_shrink_0()
-                        .accessibility_label("Clear history on exit")
-                        .checked(self.clear_history_on_exit)
-                        .on_change(cx.listener(|settings, checked, _, cx| {
-                            settings.clear_history_on_exit = *checked;
-                            settings.status = None;
-                            cx.notify();
-                        })),
-                )
-        );
+                .child(toggle.large().flex_shrink_0().accessibility_label(label))
+        };
+
+        let privacy = section()
+            .child(heading("Privacy"))
+            .child(privacy_row(
+                "Record browsing history",
+                "Keep a record of the websites you visit in your browsing history.",
+                Switch::new("record-history")
+                    .checked(self.record_history)
+                    .on_change(cx.listener(|settings, checked, _, cx| {
+                        settings.record_history = *checked;
+                        settings.status = None;
+                        cx.notify();
+                    })),
+            ))
+            .child(privacy_row(
+                "Clear history on exit",
+                "Delete browsing history when you quit the browser.",
+                Switch::new("clear-history-on-exit")
+                    .checked(self.clear_history_on_exit)
+                    .on_change(cx.listener(|settings, checked, _, cx| {
+                        settings.clear_history_on_exit = *checked;
+                        settings.status = None;
+                        cx.notify();
+                    })),
+            ))
+            .child(privacy_row(
+                "Global Privacy Control (GPC)",
+                "Send a GPC signal to websites to request that they do not track you.",
+                Switch::new("gpc")
+                    .checked(self.gpc)
+                    .on_change(cx.listener(|settings, checked, _, cx| {
+                        settings.gpc = *checked;
+                        settings.status = None;
+                        cx.notify();
+                    })),
+            ));
 
         let save = Button::new("save-settings")
             .label("Save changes")
@@ -184,6 +217,8 @@ impl Render for SettingsWindow {
                     clear_history_on_exit: settings.clear_history_on_exit,
                     save_state_on_exit: settings.save_state_on_exit,
                     user_agent: settings.user_agent.read(cx).value().to_string(),
+                    record_history: settings.record_history,
+                    gpc: settings.gpc,
                 };
                 settings.status = Some(match confy::store(SETTINGS_FILE, None, &config) {
                     Ok(()) => "Settings saved.".into(),

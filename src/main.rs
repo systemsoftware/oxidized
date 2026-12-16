@@ -81,9 +81,8 @@ fn resolve_omnibox_input(raw_input: &str) -> String {
             let is_navigable = match parsed.host() {
                 Some(Host::Domain(domain)) => {
                     domain == "localhost"
-                        || parse_domain_name(domain)
-                            .map(|d| d.has_known_suffix())
-                            .unwrap_or(false)
+                        || (domain.trim_end_matches('.').contains('.')
+                            && parse_domain_name(domain).is_ok_and(|name| name.has_known_suffix()))
                 }
                 // Direct IPv4 or IPv6 addresses
                 Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)) => true,
@@ -100,6 +99,28 @@ fn resolve_omnibox_input(raw_input: &str) -> String {
     search_url(input)
 }
 
+
+#[cfg(test)]
+mod omnibox_tests {
+    use super::{resolve_omnibox_input, search_url};
+
+    #[test]
+    fn single_label_hosts_search_without_an_explicit_scheme() {
+        for input in ["google", "google.", "google:443"] {
+            assert_eq!(resolve_omnibox_input(input), search_url(input));
+        }
+
+        for (input, expected) in [
+            ("google.com", "https://google.com/"),
+            ("https://google", "https://google/"),
+            ("localhost:8080", "https://localhost:8080/"),
+            ("127.0.0.1", "https://127.0.0.1/"),
+            ("[::1]", "https://[::1]/"),
+        ] {
+            assert_eq!(resolve_omnibox_input(input), expected);
+        }
+    }
+}
 
 fn homepage_url() -> String {
     let home = Config::load_or_default().default_url;
@@ -120,6 +141,36 @@ fn search_url(text: &str) -> String {
     let search_engine = Config::load_or_default().search_engine;
     let query: String = form_urlencoded::byte_serialize(text.as_bytes()).collect();
     format!("{search_engine}{query}")
+}
+
+fn native_gpc_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2::available!(macos = 27.0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+fn load_page(view: &WebView, url: &str) -> wry::Result<()> {
+    if !native_gpc_available()
+        && Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        && Config::load_or_default().gpc
+    {
+        let mut headers = wry::http::HeaderMap::new();
+        headers.insert("sec-gpc", wry::http::HeaderValue::from_static("1"));
+        view.raw().load_url_with_headers(url, headers)
+    } else {
+        view.raw().load_url(url)
+    }
+}
+
+fn navigate(view: &WebView, url: &str) {
+    if let Err(error) = load_page(view, url) {
+        eprintln!("Could not load page: {error}");
+    }
 }
 
 impl Browser {
@@ -151,7 +202,7 @@ impl Browser {
         let url = search_url(text);
         let tab = &mut self.tabs[self.active_tab];
         tab.built_in_url = None;
-        tab.webview.update(cx, |view, _| view.load_url(&url));
+        navigate(tab.webview.read(cx), &url);
         tab.address = if is_home_url(&url, &homepage_url()) {
             SharedString::default()
         } else {
@@ -198,6 +249,19 @@ impl Browser {
         let builder = builder.with_incognito(!add_to_history);
         let home = homepage_url();
         let url = url.unwrap_or(&home);
+        let builder = if !native_gpc_available() && Config::load_or_default().gpc {
+            builder.with_initialization_script_for_main_only(
+                r#"Object.defineProperty(Navigator.prototype, "globalPrivacyControl", {
+                    get: () => true,
+                    enumerable: true,
+                    configurable: true,
+                });"#,
+                false,
+            )
+        } else {
+            builder
+        };
+
         let built_in = url.starts_with(BUILT_IN_PROTOCOL);
         let page = if built_in { home.as_str() } else { url };
         let mut tab = Tab::new(builder, page.to_owned(), add_to_history, window, cx)?;
@@ -321,7 +385,7 @@ impl Browser {
                 }
                 #[cfg(target_os = "macos")]
                 let permissions = web_permissions::Delegates::install(webview.raw(), true, window.to_async(cx));
-                if let Err(error) = webview.raw().load_url(&homepage_url()) {
+                if let Err(error) = load_page(&webview, &homepage_url()) {
                     eprintln!("Could not load the split view: {error}");
                 }
                 self.side_panel = Some(cx.new(|_cx| {
@@ -482,7 +546,7 @@ impl Browser {
                                 tab.address = SharedString::default();
                                 browser.input.update(cx, |input, cx| input.set_value("", window, cx));
                             }
-                            tab.webview.update(cx, |view, _| view.load_url(&url));
+                            navigate(tab.webview.read(cx), &url);
                         }
                         cx.notify();
                     }
@@ -520,7 +584,10 @@ impl Browser {
                             tab.sync_favicon();
                             let home = home.get_or_insert_with(homepage_url);
                             let at_home = is_home_url(&tab.last_url, home);
-                            if tab.add_to_history && !at_home && let Err(error) = browser.history_db.execute(
+
+                            let record_history = Config::load_or_default().record_history;
+
+                            if record_history && tab.add_to_history && !at_home && let Err(error) = browser.history_db.execute(
                                 "INSERT INTO history (url) VALUES (?1)",
                                 [tab.last_url.as_str()],
                             ) {
@@ -571,6 +638,8 @@ impl Browser {
                 last_opened_url: None,
             }
         });
+        let omnibox_focus = browser.read(cx).input.read(cx).focus_handle(cx);
+        window.focus(&omnibox_focus, cx);
         (browser, restored)
     }
 }
@@ -689,7 +758,7 @@ fn render_built_in_page(url: &str, browser: &Browser, cx: &Context<Browser>) -> 
                     let tab = &mut browser.tabs[browser.active_tab];
                     tab.address = history_url.clone().into();
                     tab.built_in_url = None;
-                    tab.webview.update(cx, |view, _| view.load_url(&history_url));
+                    navigate(tab.webview.read(cx), &history_url);
                     browser.show_active_tab(window, cx);
                 }))
         })),
@@ -831,7 +900,7 @@ impl Render for Browser {
                             .disabled(built_in)
                             .on_click(cx.listener(move |browser, _, window, cx| {
                                 let default_url: String = homepage_url();
-                                home_webview.update(cx, |view, _| view.load_url(&default_url));
+                                navigate(home_webview.read(cx), &default_url);
                                 browser.tabs[browser.active_tab].address = SharedString::default();
                                 browser.input.update(cx, |input, cx| input.set_value("", window, cx));
                             })),
@@ -912,7 +981,7 @@ impl Render for Browser {
                                                             tab.built_in_url = Some(url.clone().into());
                                                         } else {
                                                             tab.built_in_url = None;
-                                                            tab.webview.update(cx, |view, _| view.load_url(&url));
+                                                            navigate(tab.webview.read(cx), &url);
                                                         }
                                                         browser.show_active_tab(window, cx);
                                                     });

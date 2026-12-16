@@ -24,6 +24,7 @@ use wry::WebViewExtMacOS;
 use crate::{
     database::{self, SitePermission},
     prompt::PromptWindow,
+    settings::Config,
 };
 
 fn origin(value: &str) -> Option<String> {
@@ -416,6 +417,12 @@ define_class!(
                 && let Some(allowed) = setting(&source, SitePermission::JavaScript)
             {
                 unsafe { preferences.setAllowsContentJavaScript(allowed) };
+            }
+
+            if preferences.respondsToSelector(sel!(setGlobalPrivacyControlEnabled:)) {
+                let enabled = Bool::new(Config::load_or_default().gpc);
+                // The runtime check keeps this compatible with older WebKit versions.
+                let _: () = unsafe { msg_send![preferences, setGlobalPrivacyControlEnabled: enabled] };
             }
 
             let previous = self.ivars();
